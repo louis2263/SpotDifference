@@ -274,6 +274,8 @@ input[type=range]{width:100%;height:44px;accent-color:var(--gold);margin:0;}
   <button id="btn-again" class="btn-main">再玩一局</button>
   <p class="hint" id="again-wait" style="display:none;">等房主決定再玩定散場……</p>
   <div style="height:12px"></div>
+  <button id="btn-dismiss" class="btn-danger" style="display:none;">散場（刪房，大家一齊走）</button>
+  <div style="height:12px"></div>
   <button id="btn-leave-result" class="btn-danger">離開房間</button>
 </section>
 
@@ -300,14 +302,14 @@ input[type=range]{width:100%;height:44px;accent-color:var(--gold);margin:0;}
 
 <div id="debug-wrap">
   <details>
-    <summary>除錯紀錄（出問題影低俾包包睇）</summary>
+    <summary>除錯視窗 · 除錯紀錄（出問題影低俾包包睇）</summary>
     <div id="debug-log"></div>
   </details>
 </div>
 <div id="version"></div>
 <script>
 "use strict";
-var VERSION = "v2026.12.22.4";
+var VERSION = "v2026.12.23.1";
 document.getElementById("version").textContent = VERSION;
 
 /* ================= pure logic (harness-tested) ================= */
@@ -592,16 +594,52 @@ function applyPenalty(room, pid, round){
   return room;
 }
 function foundCount(game){ return game && game.found ? Object.keys(game.found).length : 0; }
-// Advance reducer: all found -> next round countdown, or finished. Idempotent:
-// a second call with the same round sees round already moved / phase finished.
-function advanceRoom(room, nowMs){
-  if(!room || !room.game) return room;
+// Advance decision, shared by every phone's watchdog and the debug log.
+// ANY phone that sees the diffs all found (or all revealed by a unanimous
+// give-up) may settle the round; advancing must never depend on the host
+// phone alone (v2026.12.23.1: the host sat on 5/5 of the last image with
+// no reaction while a guest was already on the result page).
+// Returns {action, round, total, found, need} where action is one of:
+// "advance" (go next image), "finish" (last image done), "wait-reveal"
+// (give-up reveal still on screen), "not-complete", "already-finished",
+// "no-game". Pure, so the harness can pin every branch.
+function advanceDecision(room, nowMs){
+  if(!room || !room.game) return { action: "no-game" };
   var g = room.game, rounds = g.rounds || [];
   var cur = rounds[g.round - 1];
-  if(!cur) return room;
-  if(foundCount(g) < (cur.diffs || []).length) return room;
-  if(g.revealEndsAt && nowMs && nowMs < g.revealEndsAt) return room; // let everyone see the reveal
-  if(g.round >= rounds.length){ room.phase = "finished"; g.hintVotes = {};
+  var base = { round: g.round, total: rounds.length,
+    found: foundCount(g), need: cur ? (cur.diffs || []).length : 0 };
+  if(room.phase === "finished"){ base.action = "already-finished"; return base; }
+  if(room.phase !== "playing" && room.phase !== "countdown"){
+    base.action = "no-game"; return base;
+  }
+  if(!cur || base.need === 0 || base.found < base.need){
+    base.action = "not-complete"; return base;
+  }
+  // Give-up reveal hold is 2.5s. A revealEndsAt further than 4s in the
+  // future can only be clock skew on the phone that wrote it, so ignore
+  // it instead of letting every phone wait on a wrong clock.
+  if(g.revealEndsAt && nowMs && nowMs < g.revealEndsAt &&
+     g.revealEndsAt - nowMs <= 4000){
+    base.action = "wait-reveal"; base.revealEndsAt = g.revealEndsAt; return base;
+  }
+  base.action = g.round >= rounds.length ? "finish" : "advance";
+  return base;
+}
+// Advance reducer: all found -> next round countdown, or finished.
+// Idempotent and safe for every phone to run at once inside a room
+// transaction: the phase guard stops a finished room being touched
+// again, and expectedRound (the round the caller saw complete) stops a
+// delayed retry from advancing a later round it never saw. The first
+// transaction to commit moves the round / finishes; every other phone's
+// transaction then sees the new state and changes nothing.
+function advanceRoom(room, nowMs, expectedRound){
+  if(!room || !room.game) return room;
+  if(expectedRound != null && room.game.round !== expectedRound) return room;
+  var d = advanceDecision(room, nowMs);
+  if(d.action !== "advance" && d.action !== "finish") return room;
+  var g = room.game;
+  if(d.action === "finish"){ room.phase = "finished"; g.hintVotes = {};
     g.giveUpVotes = {}; g.revealEndsAt = 0; return room; }
   g.round += 1; g.found = {}; g.hintVotes = {}; g.giveUpVotes = {}; g.revealEndsAt = 0;
   g.countdownEndsAt = nowMs + 3000;
@@ -747,6 +785,10 @@ var lastFoundSeen = {};      // idx -> pid, for 嘟聲 on new finds
 var countdownTimer = null, countdownLastSec = -1;
 var photoCache = {};         // photoId -> dataURL
 var advanceWatchdog = null;
+var advanceInFlight = false;    // one advance transaction at a time per phone
+var lastAdvanceTryAt = 0;
+var lastAdvanceLogKey = "";     // dedupe watchdog log lines
+var lastResyncAt = 0;
 var cleanedPhotos = false;
 
 function newId(){ return "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
@@ -880,6 +922,8 @@ function joinRoom(name, code){
 }
 function enterRoom(code){
   roomCode = code; solo = null; cleanedPhotos = false;
+  advanceInFlight = false; lastAdvanceTryAt = 0; lastAdvanceLogKey = "";
+  lastResyncAt = 0; renderResult._sung = false; renderResult._logged = false;
   roomRef = db.ref(roomPath(code));
   photosRef = db.ref(photosPath(code));
   var meRef = roomRef.child("players/" + me.id);
@@ -898,7 +942,8 @@ function leaveRoom(silent){
   var done = function(){
     room = null; roomCode = null; roomRef = null; photosRef = null; me = null;
     renderedRoundKey = ""; lastFoundSeen = {}; photoCache = {};
-    stopCountdown(); clearInterval(advanceWatchdog);
+    stopCountdown(); clearInterval(advanceWatchdog); advanceWatchdog = null;
+    advanceInFlight = false; lastAdvanceLogKey = "";
     showPage("page-entry");
     if(!silent) logLine("已離開房間");
   };
@@ -929,13 +974,48 @@ function onRoomSnapshot(raw){
     return;
   }
   room = r;
+  var d = advanceDecision(r, Date.now());
   logLine("同步 phase=" + r.phase + " 人數=" + playerList().length +
     (r.game ? " 回合=" + r.game.round + "/" + (r.game.rounds || []).length +
-      " 已搵=" + foundCount(r.game) : ""));
-  if(r.phase === "lobby"){ renderLobby(); showPage("page-lobby"); }
-  else if(r.phase === "upload"){ renderUpload(); showPage("page-upload"); }
-  else if(r.phase === "countdown" || r.phase === "playing"){ renderGame(); showPage("page-game"); }
-  else if(r.phase === "finished"){ renderResult(); showPage("page-result"); cleanupPhotosOnce(); }
+      " 已搵=" + foundCount(r.game) + " 推進=" + d.action : "") +
+    (isHost() ? "（房主機）" : "（客人機）"));
+  routeRoom("snapshot");
+  // Any phone that sees a completed round settles it straight away;
+  // the watchdog below is the backstop if this snapshot was missed.
+  maybeAdvance("snapshot");
+}
+// Show the page for the current phase. The page switch happens FIRST and
+// rendering is guarded, so a render error can never leave a phone stuck
+// on the game page after the room has finished (the v.4 host-phone bug:
+// renderResult ran before showPage, so one throw meant no result page
+// and no further snapshot ever came to retry). The watchdog re-runs this
+// whenever the visible page disagrees with the room phase.
+function pageForPhase(phase){
+  if(phase === "lobby") return "page-lobby";
+  if(phase === "upload") return "page-upload";
+  if(phase === "countdown" || phase === "playing") return "page-game";
+  if(phase === "finished") return "page-result";
+  return null;
+}
+function routeRoom(source){
+  if(solo || !room) return;
+  var page = pageForPhase(room.phase);
+  if(!page){ logLine("路由：未知 phase=" + room.phase + "（" + source + "）"); return; }
+  var alreadyThere = $(page).classList.contains("active");
+  if(!alreadyThere){
+    logLine("路由 phase=" + room.phase + " → " + page + "（" + source + "）");
+    showPage(page);
+  }
+  try{
+    if(room.phase === "lobby") renderLobby();
+    else if(room.phase === "upload") renderUpload();
+    else if(room.phase === "countdown" || room.phase === "playing") renderGame();
+    else if(room.phase === "finished"){ renderResult(); cleanupPhotosOnce(); }
+  }catch(e){
+    logLine("render 出錯（頁已切換，watchdog 會再試）：" + e.message);
+    if(window.console) console.error(e);
+  }
+  armAdvanceWatchdog();
 }
 
 /* ================= lobby ================= */
@@ -1612,7 +1692,8 @@ function onTapImage(which, x, y){
     }
     var roundNo = room.game.round;
     withTimeout(roomRef.transaction(function(cur){
-      return claimDiff(normalizeRoom(cur) || cur, me.id, roundNo, idx);
+      if(!cur || typeof cur !== "object") return;   // abort, never delete
+      return claimDiff(normalizeRoom(cur), me.id, roundNo, idx);
     }), 10000, "搶分").then(function(res){
       var committed = normalizeRoom(res.snapshot.val());
       var winner = committed && committed.game && committed.game.found
@@ -1620,6 +1701,9 @@ function onTapImage(which, x, y){
       if(winner && winner !== me.id)
         toast("慢咗少少，呢處俾 " + nameOf(winner) + " 搶先搵到");
       // winner case: snapshot handler plays 嘟 + toast for everyone incl. me
+      // If that was the last diff, settle now from the committed state
+      // instead of waiting for a snapshot this phone might miss.
+      maybeAdvance("搵中最後一處", committed);
     }).catch(function(e){ showError("搶分失敗：" + e.message); });
     return;
   }
@@ -1635,7 +1719,8 @@ function onTapImage(which, x, y){
   toast("撳錯，扣 1 分，鎖三秒");
   var roundNo2 = room.game.round;
   roomRef.transaction(function(cur){
-    return applyPenalty(normalizeRoom(cur) || cur, me.id, roundNo2);
+    if(!cur || typeof cur !== "object") return;   // abort, never delete
+    return applyPenalty(normalizeRoom(cur), me.id, roundNo2);
   }).catch(function(e){ logLine("扣分失敗 " + e.message); });
 }
 function renderGameHudOnly(){
@@ -1713,7 +1798,8 @@ $("btn-hint").addEventListener("click", function(){
   var roundNo = room.game.round;
   $("btn-hint").disabled = true;
   withTimeout(roomRef.transaction(function(cur){
-    return requestHint(normalizeRoom(cur) || cur, me.id, roundNo);
+    if(!cur || typeof cur !== "object") return;   // abort, never delete
+    return requestHint(normalizeRoom(cur), me.id, roundNo);
   }), 10000, "提示").then(function(res){
     var committed = normalizeRoom(res.snapshot.val());
     if(!committed || !committed.game) return;
@@ -1732,6 +1818,7 @@ $("btn-hint").addEventListener("click", function(){
         Object.keys(votes).length + "/" + needed + "）");
       logLine("提示投票 " + Object.keys(votes).length + "/" + needed);
     }
+    maybeAdvance("提示揭示", committed);
     updateHintButton();
   }).catch(function(e){
     showError("提示失敗：" + e.message);
@@ -1799,7 +1886,8 @@ $("btn-giveup").addEventListener("click", function(){
   var roundNo = room.game.round;
   $("btn-giveup").disabled = true;
   withTimeout(roomRef.transaction(function(cur){
-    return requestGiveUp(normalizeRoom(cur) || cur, me.id, roundNo, Date.now());
+    if(!cur || typeof cur !== "object") return;   // abort, never delete
+    return requestGiveUp(normalizeRoom(cur), me.id, roundNo, Date.now());
   }), 10000, "放棄").then(function(res){
     var committed = normalizeRoom(res.snapshot.val());
     if(committed && committed.game){
@@ -1821,6 +1909,9 @@ $("btn-giveup").addEventListener("click", function(){
       logLine("放棄投票 " + Object.keys(votes).length + " 票" +
         (revealed ? "，全員放棄揭示" : ""));
     }
+    // Unanimous give-up: watchdog advances after the 2.5s reveal; call
+    // now too so the wait is logged and the state is on record.
+    maybeAdvance("全員放棄", committed);
     updateGiveUpButton();
   }).catch(function(e){
     showError("放棄失敗：" + e.message);
@@ -1828,24 +1919,137 @@ $("btn-giveup").addEventListener("click", function(){
   });
 });
 
-/* advance: any phone may settle, transaction makes it exactly-once */
-function maybeAdvance(){
-  if(solo || !room || !room.game || !roomRef) return;
-  var rd = currentRoundData(); if(!rd) return;
-  if(foundCount(room.game) < rd.diffs.length) return;
-  if(room.game.revealEndsAt && Date.now() < room.game.revealEndsAt) return;
-  if(room.phase !== "playing" && room.phase !== "countdown") return;
-  logLine("錯處搵晒，嘗試去下一幅");
+/* ================= advance + watchdog (v2026.12.23.1) =================
+   Advancing NEVER depends on the host phone. Every phone runs this:
+   - a snapshot, a claim/hint/give-up result, or the watchdog seeing all
+     diffs found (or unanimously given up) tries to settle the round;
+   - the room transaction + advanceRoom's phase/expectedRound guards
+     make it idempotent, so all phones trying at once still advance
+     exactly once, and a retry after someone else settled is a no-op;
+   - the watchdog ticks every second: it re-routes if the visible page
+     disagrees with the room phase, retries a stuck advance, and every
+     few seconds re-reads the server state in case this phone missed a
+     snapshot (e.g. the host phone sat on the last image at 5/5 while a
+     guest was already on the result page). */
+function roomStateKey(r){
+  if(!r) return "none";
+  var scores = Object.keys(r.players || {}).sort().map(function(k){
+    return k + ":" + ((r.players[k] || {}).score || 0);
+  }).join(",");
+  return [r.phase, r.game ? r.game.round : 0, r.game ? foundCount(r.game) : 0,
+    r.game ? (r.game.revealEndsAt || 0) : 0, scores].join("|");
+}
+function maybeAdvance(source, knownRoom){
+  if(solo || !roomRef) return false;
+  var base = knownRoom || room;
+  if(!base || !base.game) return false;
+  var now = Date.now();
+  var d = advanceDecision(base, now);
+  if(d.action === "wait-reveal"){
+    var key = "reveal-" + d.round + "-" + d.revealEndsAt;
+    if(lastAdvanceLogKey !== key){
+      lastAdvanceLogKey = key;
+      logLine("推進等緊揭示完先去下一幅 回合=" + d.round +
+        " 剩=" + Math.max(0, d.revealEndsAt - now) + "ms（" + source + "）");
+    }
+    return false;
+  }
+  if(d.action !== "advance" && d.action !== "finish") return false;
+  if(advanceInFlight) return false;               // one attempt at a time
+  if(now - lastAdvanceTryAt < 900) return false;  // watchdog retries shortly
+  advanceInFlight = true;
+  lastAdvanceTryAt = now;
+  logLine("推進嘗試 " + d.action + " 回合=" + d.round + "/" + d.total +
+    " 已搵=" + d.found + "/" + d.need + " 來源=" + source +
+    (isHost() ? " 房主機" : " 客人機"));
   roomRef.transaction(function(cur){
-    return advanceRoom(normalizeRoom(cur) || cur, Date.now());
-  }).catch(function(e){ logLine("推進失敗 " + e.message); });
+    // Returning undefined aborts; returning null would DELETE the room,
+    // so a not-yet-synced local value must never fall through as null.
+    if(!cur || typeof cur !== "object") return;
+    return advanceRoom(normalizeRoom(cur), Date.now(), d.round);
+  }).then(function(res){
+    advanceInFlight = false;
+    var committed = normalizeRoom(res.snapshot.val());
+    logLine("推進結果 committed=" + res.committed +
+      (committed ? " phase=" + committed.phase +
+        (committed.game ? " 回合=" + committed.game.round +
+          " 已搵=" + foundCount(committed.game) : "") : " 冇房資料"));
+    if(committed && roomStateKey(committed) !== roomStateKey(room)){
+      // Move THIS phone now, even if its snapshot listener missed it.
+      room = committed;
+      routeRoom("推進結果");
+    }
+    if(committed && advanceDecision(committed, Date.now()).action === "wait-reveal")
+      lastAdvanceLogKey = "";   // let the reveal-wait log line show again
+  }).catch(function(e){
+    advanceInFlight = false;
+    logLine("推進失敗（watchdog 會再試）：" + e.message);
+  });
+  return true;
+}
+var resyncInFlight = false;
+function resyncFromServer(source, force){
+  if(solo || !roomRef || resyncInFlight) return;
+  var now = Date.now();
+  if(!force && now - lastResyncAt < 4000) return;
+  lastResyncAt = now;
+  resyncInFlight = true;
+  roomRef.once("value").then(function(snap){
+    resyncInFlight = false;
+    var raw = snap.val();
+    var fresh = normalizeRoom(raw);
+    if(!fresh || !fresh.hostId){
+      if(roomCode){ logLine("watchdog 同步：間房已經冇咗（" + source + "）"); onRoomSnapshot(raw); }
+      return;
+    }
+    if(roomStateKey(fresh) !== roomStateKey(room)){
+      logLine("watchdog 同步到新狀態（" + source + "）：本地 " + roomStateKey(room) +
+        " → 伺服器 " + roomStateKey(fresh));
+      onRoomSnapshot(raw);
+    } else {
+      maybeAdvance("watchdog同步");
+    }
+  }).catch(function(e){
+    resyncInFlight = false;
+    logLine("watchdog 同步失敗（會再試）：" + e.message);
+  });
+}
+function watchdogTick(){
+  if(solo || !room || !roomRef) return;
+  var page = pageForPhase(room.phase);
+  if(page && !$(page).classList.contains("active")){
+    logLine("watchdog 發現畫面卡住：phase=" + room.phase + " 但唔喺 " + page + "，重新路由");
+    routeRoom("watchdog");
+  }
+  var d = advanceDecision(room, Date.now());
+  if(d.action === "advance" || d.action === "finish" || d.action === "wait-reveal")
+    maybeAdvance("watchdog");
+  // Catch a missed snapshot even when the local copy looks unfinished
+  // (another phone may already have finished the game for everyone).
+  resyncFromServer("watchdog定時", false);
 }
 function armAdvanceWatchdog(){
-  clearInterval(advanceWatchdog);
-  if(solo) return;
-  advanceWatchdog = setInterval(function(){ maybeAdvance(); }, 700);
-  maybeAdvance();
+  if(solo || !roomRef || advanceWatchdog) return;
+  advanceWatchdog = setInterval(watchdogTick, 1000);
+  logLine("watchdog 啟動：每秒檢查推進/畫面，定時同伺服器對數");
+  watchdogTick();
 }
+// Coming back to the foreground / regaining network is exactly when a
+// phone may have missed the finishing snapshot: resync immediately.
+document.addEventListener("visibilitychange", function(){
+  if(document.visibilityState !== "visible" || solo || !roomRef) return;
+  logLine("返到前台，即刻同步同檢查推進");
+  if(db && db.goOnline) db.goOnline();
+  resyncFromServer("返前台", true);
+  watchdogTick();
+});
+window.addEventListener("online", function(){
+  if(solo || !roomRef) return;
+  logLine("網絡返嚟，即刻同步同檢查推進");
+  if(db && db.goOnline) db.goOnline();
+  resyncFromServer("網絡恢復", true);
+  watchdogTick();
+});
 function cleanupPhotosOnce(){
   if(cleanedPhotos || !photosRef) return;
   cleanedPhotos = true;
@@ -1870,19 +2074,27 @@ function renderResult(){
       "<span class=\"pts\">" + p.score + " 分</span></li>";
   }).join("");
   var host = isHost();
+  // Host gets both decisions on the result page: 再玩一局 and 散場.
+  // Guests wait for the host, or leave on their own.
   $("btn-again").textContent = "再玩一局";
   $("btn-again").style.display = host ? "" : "none";
+  $("btn-dismiss").style.display = host ? "" : "none";
   $("again-wait").style.display = host ? "none" : "";
-  if(!renderResult._sung){ renderResult._sung = true; sndWin(); }
+  if(!renderResult._logged){
+    renderResult._logged = true;
+    logLine("結算頁顯示 " + (host ? "房主機：再玩/散場掣已出現" : "客人機：等房主決定"));
+  }
+  if(!renderResult._sung){ renderResult._sung = true;
+    try{ sndWin(); }catch(e){ logLine("勝利聲失敗：" + e.message); } }
 }
 $("btn-again").addEventListener("click", function(){
   audio();
   if(solo){ startSolo(); return; }
   if(!isHost() || !roomRef) return;
-  renderResult._sung = false;
+  renderResult._sung = false; renderResult._logged = false;
   myThumbs = []; photoCache = {}; cleanedPhotos = false; renderedRoundKey = "";
   withTimeout(roomRef.transaction(function(cur){
-    if(!cur) return cur;
+    if(!cur || typeof cur !== "object") return;   // abort, never delete
     cur.phase = "lobby"; cur.game = null; cur.photosMeta = {};
     Object.keys(cur.players || {}).forEach(function(k){ cur.players[k].score = 0; });
     return cur;
@@ -1890,6 +2102,12 @@ $("btn-again").addEventListener("click", function(){
     if(photosRef) photosRef.remove().catch(function(){});
     logLine("再玩一局，返大堂");
   }).catch(function(e){ showError("再玩失敗：" + e.message); });
+});
+$("btn-dismiss").addEventListener("click", function(){
+  audio();
+  if(solo || !isHost()) return;
+  logLine("房主撳散場，刪房");
+  leaveRoom(false);   // host leaving deletes the room and its photos
 });
 
 /* ================= solo practice ================= */
@@ -1906,7 +2124,7 @@ function startSolo(){
       round: { photoId: "solo", aspect: GAME_ASPECT,
         diffs: verifiedDiffsForImage(src.source, 5, GAME_ASPECT, rng) }
     };
-    renderedRoundKey = ""; renderResult._sung = false;
+    renderedRoundKey = ""; renderResult._sung = false; renderResult._logged = false;
     logLine("單人試玩開始，5 處錯處");
     renderGame(); showPage("page-game");
   };
@@ -1924,6 +2142,7 @@ function checkSoloDone(){
       "<span class=\"pts\">" + solo.score + " 分</span></li>";
     $("btn-again").style.display = "";
     $("btn-again").textContent = "再試一幅";
+    $("btn-dismiss").style.display = "none";
     $("again-wait").style.display = "none";
     showPage("page-result");
   }, solo.gaveUp ? 2200 : 900);
