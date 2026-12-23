@@ -309,7 +309,7 @@ input[type=range]{width:100%;height:44px;accent-color:var(--gold);margin:0;}
 <div id="version"></div>
 <script>
 "use strict";
-var VERSION = "v2026.12.23.2";
+var VERSION = "v2026.12.23.3";
 document.getElementById("version").textContent = VERSION;
 
 /* ================= pure logic (harness-tested) ================= */
@@ -689,16 +689,44 @@ function requestGiveUp(room, pid, round, nowMs){
   return room;
 }
 // Hit test: returns index of nearest diff within hit radius, else -1.
-function hitTest(diffs, x, y, aspect){
+// scale is the board zoom: the finger-tolerance floor (0.068 of image
+// width at 1x) shrinks in image coords as you zoom, so the on-screen
+// tolerance stays the same; the patch-proportional part (r * 1.55) is
+// unchanged, so tapping anywhere on the visible altered patch still
+// counts at any zoom.
+function hitTest(diffs, x, y, aspect, scale){
   var best = -1, bestDist = Infinity;
+  var floor = 0.068 / Math.max(1, scale || 1);
   for(var i = 0; i < diffs.length; i++){
     var d = diffs[i];
     var dx = x - d.x, dy = (y - d.y) / aspect;
     var dist = Math.sqrt(dx*dx + dy*dy);
-    var hitR = Math.max(d.r * 1.55, 0.068);
+    var hitR = Math.max(d.r * 1.55, floor);
     if(dist <= hitR && dist < bestDist){ best = i; bestDist = dist; }
   }
   return best;
+}
+// Map a screen tap to image-normalized coords (v2026.12.23.3 fix).
+// Which image is decided by the fixed, untransformed window rects
+// (view-a / view-b), NOT by the zoomed img/canvas rects: when zoomed,
+// those transformed rects spill past their windows and overlap the
+// other image, so the old check judged one tap against both images
+// (wrong coords on the spill-over one = penalty + lock, even after a
+// correct hit). The point is then inverse-mapped through the shared
+// zoom/pan transform: screen offset in window = t + scale * (norm *
+// window size), origin 0 0. Returns {which, x, y} or null (divider /
+// outside both windows).
+function tapToImage(clientX, clientY, rectA, rectB, zoom){
+  var which = null, rect = null;
+  if(clientX >= rectA.left && clientX <= rectA.right &&
+     clientY >= rectA.top && clientY <= rectA.bottom){ which = "a"; rect = rectA; }
+  else if(clientX >= rectB.left && clientX <= rectB.right &&
+     clientY >= rectB.top && clientY <= rectB.bottom){ which = "b"; rect = rectB; }
+  if(!rect || !rect.width || !rect.height) return null;
+  var s = (zoom && zoom.scale) || 1;
+  return { which: which,
+    x: (clientX - rect.left - ((zoom && zoom.tx) || 0)) / (s * rect.width),
+    y: (clientY - rect.top - ((zoom && zoom.ty) || 0)) / (s * rect.height) };
 }
 // Claim reducer used inside the room transaction. Mutates+returns room, or
 // returns room unchanged when the diff was already claimed / wrong phase.
@@ -1853,13 +1881,14 @@ function showOverlay(big, text){
 function hideOverlay(){ $("board-overlay").classList.remove("show"); }
 
 /* ================= tap handling ================= */
-function onTapImage(which, x, y){
+function onTapImage(which, x, y, scale){
   var rd = currentRoundData(); if(!rd) return;
   if(isCountingDown()){ toast("倒數完先開始"); return; }
   if(lockUntil > Date.now()) return;
-  var idx = hitTest(rd.diffs, x, y, rd.aspect || 1.33);
+  var idx = hitTest(rd.diffs, x, y, rd.aspect || 1.33, scale);
   var found = currentFound();
-  logLine("撳 " + which + " (" + x.toFixed(2) + "," + y.toFixed(2) + ") idx=" + idx);
+  logLine("撳 " + which + " (" + x.toFixed(2) + "," + y.toFixed(2) + ") 放大=" +
+    (scale || 1).toFixed(2) + " idx=" + idx);
   if(idx >= 0 && found[idx]){
     toast(found[idx] === "hint" ? "呢處係提示顯示嘅，冇人攞分，唔扣分"
       : found[idx] === "giveup" ? "呢處係全員放棄揭示嘅，冇人攞分，唔扣分"
@@ -2400,16 +2429,19 @@ $("btn-zoom-reset").addEventListener("click", resetZoom);
     var wasSingle = Object.keys(pointers).length === 1 && pointers[e.pointerId];
     delete pointers[e.pointerId];
     if(wasSingle && moved < 10 && Date.now() - downAt < 500){
-      // tap: which image, normalized coords (bounding rect accounts for zoom)
-      [["a", "img-a"], ["b", "canvas-b"]].forEach(function(pair){
-        var rect = $(pair[1]).getBoundingClientRect();
-        if(e.clientX >= rect.left && e.clientX <= rect.right &&
-           e.clientY >= rect.top && e.clientY <= rect.bottom){
-          onTapImage(pair[0],
-            (e.clientX - rect.left) / rect.width,
-            (e.clientY - rect.top) / rect.height);
-        }
-      });
+      // tap: decide the image by the fixed window rects and inverse-map
+      // through the shared zoom/pan (see tapToImage). One tap, one image,
+      // judged at the spot actually tapped at any zoom.
+      var hit = tapToImage(e.clientX, e.clientY,
+        $("view-a").getBoundingClientRect(),
+        $("view-b").getBoundingClientRect(), zoom);
+      if(hit){
+        logLine("撳換算 螢幕(" + Math.round(e.clientX) + "," + Math.round(e.clientY) +
+          ") 圖=" + hit.which + " 放大=" + zoom.scale.toFixed(2) +
+          " 平移=(" + Math.round(zoom.tx) + "," + Math.round(zoom.ty) +
+          ") → 原圖(" + hit.x.toFixed(3) + "," + hit.y.toFixed(3) + ")");
+        onTapImage(hit.which, hit.x, hit.y, zoom.scale);
+      }
     }
     if(Object.keys(pointers).length === 0){ downPos = null; }
   }
