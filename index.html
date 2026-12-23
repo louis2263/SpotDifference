@@ -309,7 +309,7 @@ input[type=range]{width:100%;height:44px;accent-color:var(--gold);margin:0;}
 <div id="version"></div>
 <script>
 "use strict";
-var VERSION = "v2026.12.23.3";
+var VERSION = "v2026.12.23.4";
 document.getElementById("version").textContent = VERSION;
 
 /* ================= pure logic (harness-tested) ================= */
@@ -944,6 +944,102 @@ var lastAdvanceTryAt = 0;
 var lastAdvanceLogKey = "";     // dedupe watchdog log lines
 var lastResyncAt = 0;
 var cleanedPhotos = false;
+var photoFetchInFlight = {};   // photoId -> Promise<dataURL> (dedupe concurrent loads)
+var photoFetchFailedAt = {};   // photoId -> when a load last exhausted its retries
+var startingGame = false;      // host pressed 開始：loading/verifying, button locked
+
+/* ================= photo loading (v2026.12.23.4) =================
+   Four photos uploaded, host pressed 開始 and got bounced straight
+   back out with 「載入相片逾時」; pressing again worked because the
+   first attempt had already pulled some photos into cache. So a
+   single slow load must never fail the start: photos preload into
+   cache in the background as soon as they appear in the upload
+   phase, every load retries a few times with a longer timeout,
+   concurrent loads of the same photo share one request, and
+   anything already cached is never fetched again. */
+function fetchPhoto(photoId){
+  if(photoCache[photoId]) return Promise.resolve(photoCache[photoId]);
+  if(photoFetchInFlight[photoId]) return photoFetchInFlight[photoId];
+  var ref = photosRef;
+  if(!ref) return Promise.reject(new Error("未入房，載入唔到相片"));
+  var attempt = 0;
+  var startedAt = Date.now();
+  function tryOnce(){
+    attempt++;
+    if(photoCache[photoId]) return Promise.resolve(photoCache[photoId]);
+    if(photosRef !== ref) throw new Error("已離開房間");
+    logLine("載入相片 " + photoId + " 第" + attempt + "次嘗試");
+    var req = ref.child(photoId).once("value");
+    // Even if this attempt times out, a late reply still fills the
+    // cache, so the retry (or the next press of 開始） may not need
+    // the network at all.
+    req.then(function(snap){
+      var v = snap.val(); if(v) photoCache[photoId] = v;
+    }, function(){});
+    return withTimeout(req, 20000, "載入相片").then(function(snap){
+      var dataUrl = snap.val();
+      if(!dataUrl){
+        var gone = new Error("有相唔見咗，請重新上載");
+        gone.noRetry = true;
+        throw gone;
+      }
+      photoCache[photoId] = dataUrl;
+      delete photoFetchFailedAt[photoId];
+      logLine("載入相片 " + photoId + " 完成 " +
+        Math.round(dataUrl.length / 1024) + "KB 用咗 " +
+        ((Date.now() - startedAt) / 1000).toFixed(1) +
+        "秒（第" + attempt + "次嘗試）");
+      return dataUrl;
+    }).catch(function(e){
+      if(e.noRetry || photosRef !== ref) throw e;
+      if(photoCache[photoId]) return photoCache[photoId];
+      if(attempt >= 4){
+        photoFetchFailedAt[photoId] = Date.now();
+        throw new Error("載入相片失敗（已自動重試 " + attempt +
+          " 次）：" + e.message);
+      }
+      var wait = attempt * 1000;
+      logLine("載入相片 " + photoId + " 第" + attempt + "次失敗：" +
+        e.message + "，" + (wait / 1000) + "秒後自動重試");
+      return new Promise(function(res){ setTimeout(res, wait); }).then(tryOnce);
+    });
+  }
+  var p = tryOnce();
+  photoFetchInFlight[photoId] = p;
+  var clear = function(){
+    if(photoFetchInFlight[photoId] === p) delete photoFetchInFlight[photoId];
+  };
+  p.then(clear, clear);
+  return p;
+}
+/* Background preload during the upload phase: every uploaded photo
+   is pulled into this phone's cache as soon as it appears, so by
+   the time everyone is ready the host pressing 開始 (and every
+   phone showing round 1) needs no network wait. A photo whose
+   preload exhausted its retries is left alone for 15s so snapshots
+   cannot spin it in a retry loop; pressing 開始 still tries at once. */
+function preloadPhotos(){
+  if(!room || room.phase !== "upload" || !photosRef) return;
+  var ids = Object.keys(room.photosMeta || {});
+  var todo = ids.filter(function(id){
+    return !photoCache[id] && !photoFetchInFlight[id] &&
+      !(photoFetchFailedAt[id] && Date.now() - photoFetchFailedAt[id] < 15000);
+  });
+  if(!todo.length) return;
+  logLine("預載相片：仲有 " + todo.length + "/" + ids.length +
+    " 張未入 cache，背景載入緊");
+  todo.forEach(function(id){
+    fetchPhoto(id).then(function(){
+      if(room && room.phase === "upload" && !startingGame) renderUpload();
+    }, function(e){
+      logLine("預載相片 " + id + " 失敗（撳開始會再試）：" + e.message);
+    });
+  });
+}
+function resetStartState(){
+  startingGame = false;
+  $("btn-start").textContent = "開始遊戲";
+}
 
 function newId(){ return "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
 function isHost(){ return room && me && room.hostId === me.id; }
@@ -1096,6 +1192,7 @@ function leaveRoom(silent){
   var done = function(){
     room = null; roomCode = null; roomRef = null; photosRef = null; me = null;
     renderedRoundKey = ""; lastFoundSeen = {}; photoCache = {};
+    photoFetchInFlight = {}; photoFetchFailedAt = {}; resetStartState();
     stopCountdown(); clearInterval(advanceWatchdog); advanceWatchdog = null;
     advanceInFlight = false; lastAdvanceLogKey = "";
     showPage("page-entry");
@@ -1155,6 +1252,9 @@ function routeRoom(source){
   if(solo || !room) return;
   var page = pageForPhase(room.phase);
   if(!page){ logLine("路由：未知 phase=" + room.phase + "（" + source + "）"); return; }
+  // Leaving the upload phase ends any 開始 press: unlock the button
+  // so the next upload phase (再玩一局） starts clean.
+  if(room.phase !== "upload" && startingGame) resetStartState();
   var alreadyThere = $(page).classList.contains("active");
   if(!alreadyThere){
     logLine("路由 phase=" + room.phase + " → " + page + "（" + source + "）");
@@ -1270,10 +1370,19 @@ function renderUpload(){
   $("upload-progress").innerHTML = html;
   var host = isHost();
   $("btn-start").style.display = host ? "" : "none";
-  $("btn-start").disabled = !allReady;
-  $("upload-wait").textContent = allReady
-    ? (host ? "齊晒喇，撳開始遊戲！" : "齊晒喇，等房主開始……")
-    : "等大家上載齊……";
+  // While 開始 is loading/verifying, snapshots must not re-enable the
+  // button or overwrite the progress text (double-press guard).
+  $("btn-start").disabled = !allReady || startingGame;
+  if(!startingGame){
+    var ids = Object.keys(room.photosMeta);
+    var cached = ids.filter(function(k){ return !!photoCache[k]; }).length;
+    var preloadNote = (allReady && cached < ids.length)
+      ? "（相片預載緊 " + cached + "/" + ids.length + "）" : "";
+    $("upload-wait").textContent = allReady
+      ? (host ? "齊晒喇，撳開始遊戲！" : "齊晒喇，等房主開始……") + preloadNote
+      : "等大家上載齊……";
+  }
+  preloadPhotos();
 }
 $("btn-camera").addEventListener("click", function(){ $("file-camera").click(); });
 $("btn-album").addEventListener("click", function(){ $("file-album").click(); });
@@ -1504,6 +1613,7 @@ window.addEventListener("resize", function(){ if(cropState) renderCrop(); });
 /* ================= start game (host) ================= */
 $("btn-start").addEventListener("click", function(){
   audio();
+  if(startingGame) return;   // already loading: ignore repeat presses
   if(!isHost() || !room) return;
   var need = room.settings.photosPer;
   var list = playerList();
@@ -1523,49 +1633,97 @@ $("btn-start").addEventListener("click", function(){
   var rng = mulberry32((Date.now() ^ Math.floor(Math.random() * 1e9)) >>> 0);
   var order = shuffle(chosen, rng);
   var settings = room.settings;
-  $("btn-start").disabled = true;
-  $("upload-wait").textContent = "改圖驗證緊，確保每個錯處都睇得出……";
+  // Lock the button and show progress until the game actually starts
+  // (routeRoom unlocks it when the phase leaves upload). Photos are
+  // loaded one by one with progress; preload has normally cached
+  // them all already, and fetchPhoto retries a slow load instead of
+  // bouncing the host back out on a single timeout (v2026.12.23.4).
+  startingGame = true;
+  var btn = $("btn-start");
+  btn.disabled = true;
+  var total = order.length, loaded = 0;
+  function progress(msg){
+    btn.textContent = msg;
+    $("upload-wait").textContent = msg + "（唔好離開呢頁）";
+  }
+  progress("載入緊相片 0/" + total + "……");
+  logLine("房主撳開始：共 " + total + " 幅，已喺 cache " +
+    order.filter(function(id){ return !!photoCache[id]; }).length + " 張");
   // Load every photo and verify each diff against its real pixels before
   // the round exists, so an invisible diff can never reach the players.
-  Promise.all(order.map(function(photoId, i){
-    var count = diffCountForRound(settings, i + 1);
-    var getData = photoCache[photoId]
-      ? Promise.resolve(photoCache[photoId])
-      : withTimeout(photosRef.child(photoId).once("value"), 15000, "載入相片")
-          .then(function(snap){
-            var dataUrl = snap.val();
-            if(!dataUrl) throw new Error("有相唔見咗，請重新上載");
-            photoCache[photoId] = dataUrl;
-            return dataUrl;
-          });
-    return getData.then(loadImageEl).then(function(img){
-      // diffs are verified on the exact 4:3 image the board will show
-      var src = gameImageSource(img).source;
-      logLine("第" + (i + 1) + "幅驗證錯處 x" + count);
-      return { photoId: photoId, aspect: GAME_ASPECT,
-        diffs: verifiedDiffsForImage(src, count, GAME_ASPECT, rng) };
+  var rounds = [];
+  var chain = Promise.resolve();
+  order.forEach(function(photoId, i){
+    chain = chain.then(function(){
+      var count = diffCountForRound(settings, i + 1);
+      if(photoCache[photoId])
+        logLine("第" + (i + 1) + "幅相已喺 cache，唔使載入");
+      return fetchPhoto(photoId).then(function(dataUrl){
+        loaded++;
+        progress("改圖驗證緊 " + loaded + "/" + total + "……");
+        return loadImageEl(dataUrl);
+      }).then(function(img){
+        // diffs are verified on the exact 4:3 image the board will show
+        var src = gameImageSource(img).source;
+        logLine("第" + (i + 1) + "幅驗證錯處 x" + count);
+        rounds.push({ photoId: photoId, aspect: GAME_ASPECT,
+          diffs: verifiedDiffsForImage(src, count, GAME_ASPECT, rng) });
+        if(loaded < total)
+          progress("載入緊相片 " + loaded + "/" + total + "……");
+      });
     });
-  })).then(function(rounds){
+  });
+  chain.then(function(){
+    progress("開局緊……");
     logLine("開局 回合=" + rounds.length + " 每幅錯處=" +
       rounds.map(function(r){ return r.diffs.length; }).join(","));
-    return withTimeout(roomRef.transaction(function(cur){
-      if(!cur || cur.phase !== "upload") return cur;
-      Object.keys(cur.players || {}).forEach(function(k){ cur.players[k].score = 0; });
-      cur.game = { round: 1, rounds: rounds, found: {}, hintVotes: {},
-        giveUpVotes: {}, revealEndsAt: 0, countdownEndsAt: Date.now() + 3000 };
-      cur.phase = "countdown";
-      return cur;
-    }), 12000, "開始遊戲").then(function(res){
-      var committed = res.snapshot.val();
-      if(!committed || committed.phase === "upload"){
-        $("btn-start").disabled = false;
-        showError("開始唔到，請再撳一次");
-        if(room && room.phase === "upload") renderUpload();
+    // The start transaction retries too: it only applies while the
+    // phase is still upload, so a retry after a timeout that
+    // actually committed just sees the countdown phase and succeeds.
+    var attempt = 0;
+    function tryStart(){
+      attempt++;
+      logLine("開局寫入 第" + attempt + "次嘗試");
+      return withTimeout(roomRef.transaction(function(cur){
+        if(!cur || cur.phase !== "upload") return cur;
+        Object.keys(cur.players || {}).forEach(function(k){ cur.players[k].score = 0; });
+        cur.game = { round: 1, rounds: rounds, found: {}, hintVotes: {},
+          giveUpVotes: {}, revealEndsAt: 0, countdownEndsAt: Date.now() + 3000 };
+        cur.phase = "countdown";
+        return cur;
+      }), 20000, "開始遊戲").then(function(res){
+        var committed = res.snapshot.val();
+        if(!committed){
+          var gone = new Error("間房唔見咗");
+          gone.noRetry = true;
+          throw gone;
+        }
+        if(committed.phase === "upload")
+          throw new Error("開局未寫入到");
+        logLine("開局成功，入倒數（第" + attempt + "次嘗試）");
+      }).catch(function(e){
+        if(e.noRetry || attempt >= 3) throw e;
+        logLine("開局寫入第" + attempt + "次失敗：" + e.message + "，1秒後自動重試");
+        return new Promise(function(res){ setTimeout(res, 1000); }).then(tryStart);
+      });
+    }
+    return tryStart();
+  }).then(function(){
+    progress("入緊遊戲……");
+    // routeRoom unlocks the button when the countdown snapshot
+    // arrives; if it somehow never does, unlock after 20s so the
+    // host is never stuck with a dead button.
+    setTimeout(function(){
+      if(startingGame && room && room.phase === "upload"){
+        logLine("開局後20秒仲喺上載頁，重置開始掣俾房主再撳");
+        resetStartState();
+        renderUpload();
       }
-    });
+    }, 20000);
   }).catch(function(e){
-    $("btn-start").disabled = false;
-    showError("開始失敗：" + e.message);
+    resetStartState();
+    showError("開始失敗：" + e.message +
+      "（已載入嘅相保留咗，再撳開始唔使重新載入）");
     if(room && room.phase === "upload") renderUpload();
   });
 });
@@ -1638,13 +1796,10 @@ function loadRoundImage(rd){
   if(solo){ show(solo.imgSrc); return; }
   if(photoCache[rd.photoId]){ show(photoCache[rd.photoId]); return; }
   toast("載入緊圖片……");
-  withTimeout(photosRef.child(rd.photoId).once("value"), 15000, "載入圖片").then(function(snap){
-    var dataUrl = snap.val();
-    if(!dataUrl){ showError("呢幅圖唔見咗（可能已被清理）"); return; }
-    photoCache[rd.photoId] = dataUrl;
+  fetchPhoto(rd.photoId).then(function(dataUrl){
     toast("");
     show(dataUrl);
-  }).catch(function(e){ showError(e.message); });
+  }).catch(function(e){ toast(""); showError(e.message); });
 }
 /* Programmatic alteration: each diff is an irregular feathered patch
    whose content keeps the photo's own texture (nearby clone, small
@@ -2306,6 +2461,7 @@ $("btn-again").addEventListener("click", function(){
   if(!isHost() || !roomRef) return;
   renderResult._sung = false; renderResult._logged = false;
   myThumbs = []; photoCache = {}; cleanedPhotos = false; renderedRoundKey = "";
+  photoFetchInFlight = {}; photoFetchFailedAt = {}; resetStartState();
   withTimeout(roomRef.transaction(function(cur){
     if(!cur || typeof cur !== "object") return;   // abort, never delete
     cur.phase = "lobby"; cur.game = null; cur.photosMeta = {};
