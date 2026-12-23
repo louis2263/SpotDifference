@@ -309,7 +309,7 @@ input[type=range]{width:100%;height:44px;accent-color:var(--gold);margin:0;}
 <div id="version"></div>
 <script>
 "use strict";
-var VERSION = "v2026.12.23.1";
+var VERSION = "v2026.12.23.2";
 document.getElementById("version").textContent = VERSION;
 
 /* ================= pure logic (harness-tested) ================= */
@@ -317,7 +317,30 @@ document.getElementById("version").textContent = VERSION;
 function mulberry32(seed){ return function(){ seed|=0; seed=seed+0x6D2B79F5|0;
   var t=Math.imul(seed^seed>>>15,1|seed); t=t+Math.imul(t^t>>>7,61|t)^t;
   return ((t^t>>>14)>>>0)/4294967296; }; }
+/* Alteration kinds (v2026.12.23.2: natural, texture-preserving).
+   The type names are the old vocabulary on purpose, so a phone still
+   on the previous version renders every diff visibly (more strongly)
+   at the same spot instead of an invisible patch:
+     shift+mode clone  copy nearby texture over the spot (small object
+                       disappears / pattern continues plausibly)
+     shift+mode nudge  the content inside moves a little
+     hue               small hue rotation, luminance untouched
+     dark / bright     gentle gamma, shading and texture kept
+     flip              mirror the small patch
+     blur              soften detail, no colour push
+   No solid or highly saturated colour blobs: every kind keeps the
+   photo's own light, shade and grain, so a single image does not
+   look doctored, while side-by-side comparison still shows it. */
 var DIFF_TYPES = ["hue","flip","blur","shift","dark","bright"];
+function pickDiffKind(rng){
+  var v = rng();
+  if(v < 0.26) return { type: "shift", mode: "clone" };
+  if(v < 0.40) return { type: "shift", mode: "nudge" };
+  if(v < 0.62) return { type: "hue", mode: "" };
+  if(v < 0.82) return { type: rng() < 0.5 ? "dark" : "bright", mode: "" };
+  if(v < 0.91) return { type: "flip", mode: "" };
+  return { type: "blur", mode: "" };
+}
 function diffCountForRound(settings, round){ // round 1-based
   if(settings && settings.diffMode === "inc") return Math.min(10, 5 + (round - 1));
   var n = settings ? settings.diffCount : 5;
@@ -330,38 +353,35 @@ function placeDiffs(count, aspect, rng){
   var diffs = [], tries = 0;
   while(diffs.length < count && tries < 4000){
     tries++;
-    var r = 0.058 + rng() * 0.028;                    // diameter ~12-17% of width
-    var ry = r * aspect;                              // r in height units
-    var x = r + 0.012 + rng() * (1 - 2 * r - 0.024);
-    var y = ry + 0.012 + rng() * Math.max(0.01, 1 - 2 * ry - 0.024);
-    if(y < ry || y > 1 - ry) continue;
-    var ok = true;
-    for(var i = 0; i < diffs.length; i++){
-      var d = diffs[i];
-      var dx = x - d.x, dy = (y - d.y) / aspect;      // dy in width units
-      if(Math.sqrt(dx*dx + dy*dy) < (r + d.r) * 1.18){ ok = false; break; }
-    }
-    if(!ok) continue;
-    diffs.push({ x:+x.toFixed(4), y:+y.toFixed(4), r:+r.toFixed(4),
-      type: DIFF_TYPES[Math.floor(rng() * DIFF_TYPES.length)],
-      hue: Math.floor(70 + rng() * 160),
-      dx: +((rng() < 0.5 ? -1 : 1) * (0.10 + rng() * 0.12)).toFixed(4),
-      dy: +((rng() < 0.5 ? -1 : 1) * (0.10 + rng() * 0.12)).toFixed(4) });
+    var cand = makeCandidate(aspect, rng);
+    if(separatedFromAll(cand, diffs, aspect)) diffs.push(cand);
   }
   return diffs;
 }
-/* ---- visible-difference verification (v.2 fix: 5th diff was invisible) ----
-   Every diff is simulated on the real photo pixels before the round is
-   created. A candidate only passes when the altered core differs enough
-   from the original: mean per-channel difference and the fraction of
-   strongly-changed pixels both clear a floor. Candidates landing on
-   uniform / very dark areas (flip, blur, hue there change almost
-   nothing) are rejected and retried at another spot or with another
-   alteration type, so no diff can be practically invisible. */
-var DIFF_MIN_MEAN = 16;      // mean |diff| per channel, 0..255
-var DIFF_MIN_STRONG = 0.28;  // fraction of core pixels with mean |diff| > 28
+/* ---- visible-but-natural verification ----
+   Every diff is simulated on the real photo pixels (feathered mask
+   composited over the original, exactly as players will see it)
+   before the round is created, and must land in a window:
+   - floor: mean difference and strongly-changed fraction clear a
+     minimum, so no diff is practically invisible (the old 5th-diff
+     bug: alteration on a uniform/dark area changed almost nothing);
+   - ceiling: mean/strong stay under a cap, so no diff is a glaring
+     blotch either (v2026.12.23.2: blue/purple patches gave it away);
+   - texture: the original spot must carry some detail, because any
+     visible change on a flat area reads as a painted blob, while the
+     same change inside real texture blends in.
+   Candidates are ranked by closeness to a target difference, never
+   by "biggest change wins" — that preference is what used to select
+   the most garish spots. */
+var DIFF_MIN_MEAN = 10;      // mean |diff| per channel, 0..255
+var DIFF_MIN_STRONG = 0.24;  // fraction of core pixels with mean |diff| > 20
+var DIFF_MAX_MEAN = 40;      // naturalness ceiling
+var DIFF_MAX_STRONG = 0.92;
+var DIFF_MIN_TEXTURE = 5;    // mean luminance gradient of the original spot
+var DIFF_MAX_HOT = 0.18;     // hue only: core fraction changed by > 40
 function diffMetricFromPixels(orig, alt, size, rPx){
-  var c = size / 2, core = rPx * 0.68, total = 0, strong = 0, n = 0;
+  var c = size / 2, core = rPx * 0.72, total = 0, strong = 0, hot = 0, n = 0;
+  var texTotal = 0, texN = 0, chromaTotal = 0;
   for(var y = 0; y < size; y++){
     for(var x = 0; x < size; x++){
       var dx = x + 0.5 - c, dy = y + 0.5 - c;
@@ -369,78 +389,159 @@ function diffMetricFromPixels(orig, alt, size, rPx){
       var i = (y * size + x) * 4;
       var d = (Math.abs(alt[i] - orig[i]) + Math.abs(alt[i+1] - orig[i+1]) +
                Math.abs(alt[i+2] - orig[i+2])) / 3;
-      total += d; if(d > 28) strong++; n++;
+      total += d; if(d > 20) strong++; if(d > 40) hot++; n++;
+      chromaTotal += Math.max(orig[i], orig[i+1], orig[i+2]) -
+        Math.min(orig[i], orig[i+1], orig[i+2]);
+      if(x + 1 < size && y + 1 < size){
+        var l0 = 0.299*orig[i] + 0.587*orig[i+1] + 0.114*orig[i+2];
+        var lx = 0.299*orig[i+4] + 0.587*orig[i+5] + 0.114*orig[i+6];
+        var j = i + size * 4;
+        var ly = 0.299*orig[j] + 0.587*orig[j+1] + 0.114*orig[j+2];
+        texTotal += (Math.abs(lx - l0) + Math.abs(ly - l0)) / 2; texN++;
+      }
     }
   }
-  if(!n) return { mean: 0, strong: 0 };
-  return { mean: total / n, strong: strong / n };
+  if(!n) return { mean: 0, strong: 0, hot: 0, chroma: 0, texture: 0 };
+  return { mean: total / n, strong: strong / n, hot: hot / n,
+    chroma: chromaTotal / n,
+    texture: texN ? texTotal / texN : 0 };
 }
 function isVisibleDiff(m){
   return !!m && m.mean >= DIFF_MIN_MEAN && m.strong >= DIFF_MIN_STRONG;
 }
+function isNaturalDiff(m){
+  return isVisibleDiff(m) && m.mean <= DIFF_MAX_MEAN &&
+    m.strong <= DIFF_MAX_STRONG &&
+    ((m.type && m.type !== "hue") || (m.hot || 0) <= DIFF_MAX_HOT) &&
+    (m.texture || 0) >= DIFF_MIN_TEXTURE;
+}
+// tier 3 = visible and natural, 2 = visible only, 1 = too weak.
+// Within a tier, closer to the target window scores higher.
+function diffQuality(m){
+  var tier = isNaturalDiff(m) ? 3 : isVisibleDiff(m) ? 2 : 1;
+  // flat target band: anything landing inside it is equally good, so
+  // the search does not always crown the one kind that can dial its
+  // mean to exactly the target (softening) over clone/hue/nudge
+  var bandMiss = Math.max(0, 14 - m.mean, m.mean - 26);
+  var penalty = bandMiss * 1.4 +
+    Math.max(0, 0.32 - m.strong) * 90 +
+    Math.max(0, m.strong - 0.55) * 30 +
+    ((m.type && m.type !== "hue") ? 0 :
+      Math.max(0, (m.hot || 0) - DIFF_MAX_HOT) * 60 +
+      Math.max(0, (m.chroma || 0) - 95) * 0.12) +
+    Math.max(0, m.mean - DIFF_MAX_MEAN) * 3 +
+    Math.max(0, DIFF_MIN_TEXTURE - (m.texture || 0)) * 5 +
+    (m.mean < DIFF_MIN_MEAN ? (DIFF_MIN_MEAN - m.mean) * 7 : 0);
+  return { tier: tier, score: -penalty };
+}
+function clampAmt(d){
+  var a = (d && d.amt != null) ? d.amt : 0.7;   // legacy diffs: gentle
+  return Math.max(0.2, Math.min(1.2, a));
+}
+/* Irregular feathered mask: an ellipse whose edge wobbles with a few
+   seeded harmonics, fading smoothly over a wide band. No perfect
+   circle outline for the eye to catch. Pure, so the harness can
+   composite exactly what the canvas renderer draws. */
+function diffShapeParams(d){
+  var seed = (d && d.seed != null) ? d.seed
+    : Math.floor(((d && d.x) || 0) * 100000 + ((d && d.y) || 0) * 1000) + 7;
+  var rng = mulberry32(seed >>> 0);
+  return { a1: 0.05 + rng() * 0.05, p1: rng() * 6.2832,
+    a2: 0.03 + rng() * 0.04, p2: rng() * 6.2832,
+    a3: 0.02 + rng() * 0.03, p3: rng() * 6.2832,
+    squash: (d && d.squash) || 0.88, rot: (d && d.rot) || 0 };
+}
+function diffMaskAlpha(shape, dx, dy, rPx){
+  var cos = Math.cos(shape.rot), sin = Math.sin(shape.rot);
+  var ex = (dx * cos + dy * sin) / rPx;
+  var ey = (-dx * sin + dy * cos) / (rPx * shape.squash);
+  var dist = Math.sqrt(ex * ex + ey * ey);
+  if(dist >= 1.05) return 0;
+  var th = Math.atan2(ey, ex);
+  var wobble = 1 + shape.a1 * Math.sin(3 * th + shape.p1) +
+    shape.a2 * Math.sin(5 * th + shape.p2) +
+    shape.a3 * Math.sin(2 * th + shape.p3);
+  var t = dist / (0.86 * wobble);        // edge stays inside the patch
+  if(t <= 0.55) return 1;
+  if(t >= 1) return 0;
+  var u = (t - 0.55) / 0.45;
+  return 1 - u * u * (3 - 2 * u);        // smoothstep fade
+}
+// Source-rect offset (px) for shift diffs: clone copies the nearby
+// texture stored in dx,dy; nudge moves the content a little, so the
+// source sits opposite the movement, scaled by the calibrated amt.
+function diffSourceOffset(d, w, h){
+  if(d.mode === "nudge"){
+    var dist = (0.20 + 0.40 * clampAmt(d)) * d.r * w;
+    var ang = d.ang || 0;
+    return { ox: -Math.cos(ang) * dist, oy: -Math.sin(ang) * dist };
+  }
+  return { ox: (d.dx || 0) * w, oy: (d.dy || 0) * h };
+}
 // Pixel transforms, done by hand instead of ctx.filter so every phone
 // (including browsers without canvas filter support) renders the same
-// alteration that was verified. Strength floors raised vs v.1.
-function transformPatchPixels(data, type, hueDeg){
+// alteration that was verified. All of them preserve the photo's
+// luminance texture: hue rotates chroma around the luminance, dark /
+// bright are gentle gammas. amt (calibrated per diff, ~0.25..1.15)
+// scales the strength; dir picks the direction.
+function transformPatchPixels(data, type, hueDeg, amt, dir){
   var i, r, g, b, lum;
+  var a = (amt == null) ? 0.7 : Math.max(0.2, Math.min(1.2, amt));
+  var sgn = (dir != null) ? (dir < 0 ? -1 : 1) : (hueDeg < 0 ? -1 : 1);
   if(type === "hue"){
-    var a = (hueDeg || 120) * Math.PI / 180, cosA = Math.cos(a), sinA = Math.sin(a);
-    var m00 = 0.213 + cosA*0.787 - sinA*0.213, m01 = 0.715 - cosA*0.715 - sinA*0.715,
-        m02 = 0.072 - cosA*0.072 + sinA*0.928,
-        m10 = 0.213 - cosA*0.213 + sinA*0.143, m11 = 0.715 + cosA*0.285 + sinA*0.140,
-        m12 = 0.072 - cosA*0.072 - sinA*0.283,
-        m20 = 0.213 - cosA*0.213 - sinA*0.787, m21 = 0.715 - cosA*0.715 + sinA*0.715,
-        m22 = 0.072 + cosA*0.928 + sinA*0.072;
+    var theta = sgn * (18 + 48 * a) * Math.PI / 180;   // ~30-75 degrees
+    var cosT = Math.cos(theta), sinT = Math.sin(theta);
+    // most photos are muted, so a pure rotation barely shows; a
+    // moderate chroma lift makes the tint readable while luminance
+    // (all the shading and grain) stays exact. Saturated spots are
+    // dialled back by the per-diff amt calibration.
+    var chroma = 1 + 0.38 * a;
     for(i = 0; i < data.length; i += 4){
       r = data[i]; g = data[i+1]; b = data[i+2];
-      var nr = m00*r + m01*g + m02*b, ng = m10*r + m11*g + m12*b, nb = m20*r + m21*g + m22*b;
-      lum = 0.299*nr + 0.587*ng + 0.114*nb;                 // saturate x1.9
-      data[i]   = lum + (nr - lum) * 1.9;
-      data[i+1] = lum + (ng - lum) * 1.9;
-      data[i+2] = lum + (nb - lum) * 1.9;
+      lum = 0.299*r + 0.587*g + 0.114*b;
+      var u = r - lum, v = b - lum;
+      var nr = lum + (u * cosT - v * sinT) * chroma;
+      var nb = lum + (u * sinT + v * cosT) * chroma;
+      data[i]   = nr;
+      data[i+2] = nb;
+      data[i+1] = (lum - 0.299*nr - 0.114*nb) / 0.587;  // luminance exact
     }
-  } else if(type === "dark"){
+  } else if(type === "dark" || type === "bright"){
+    var exp = type === "dark" ? 1 + 0.6 * a : 1 / (1 + 0.5 * a);
+    var lut = new Array(256);
+    for(i = 0; i < 256; i++) lut[i] = 255 * Math.pow(i / 255, exp);
     for(i = 0; i < data.length; i += 4){
-      r = data[i] * 0.38; g = data[i+1] * 0.38; b = data[i+2] * 0.38;
-      lum = 0.299*r + 0.587*g + 0.114*b;                    // saturate x1.25
-      data[i] = lum + (r - lum) * 1.25;
-      data[i+1] = lum + (g - lum) * 1.25;
-      data[i+2] = lum + (b - lum) * 1.25;
-    }
-  } else if(type === "bright"){
-    for(i = 0; i < data.length; i += 4){
-      r = Math.min(255, data[i] * 1.5 + 34);
-      g = Math.min(255, data[i+1] * 1.5 + 34);
-      b = Math.min(255, data[i+2] * 1.5 + 34);
-      lum = 0.299*r + 0.587*g + 0.114*b;                    // wash out a little
-      data[i] = r + (lum - r) * 0.25;
-      data[i+1] = g + (lum - g) * 0.25;
-      data[i+2] = b + (lum - b) * 0.25;
-    }
-  } else if(type === "blur"){
-    // blur itself happens when the patch is drawn (downscale + upscale);
-    // this colour push makes the blurred patch read clearly too.
-    for(i = 0; i < data.length; i += 4){
-      r = data[i]; g = data[i+1]; b = data[i+2];
-      lum = 0.299*r + 0.587*g + 0.114*b;                    // saturate x1.95
-      r = lum + (r - lum) * 1.95; g = lum + (g - lum) * 1.95; b = lum + (b - lum) * 1.95;
-      data[i]   = (r - 128) * 1.22 + 128 + 16;              // contrast + lift
-      data[i+1] = (g - 128) * 1.22 + 128 + 16;
-      data[i+2] = (b - 128) * 1.22 + 128 + 16;
+      data[i] = lut[data[i]]; data[i+1] = lut[data[i+1]]; data[i+2] = lut[data[i+2]];
     }
   }
+  // blur: softening happens when the patch is drawn (blend toward a
+  // downscaled copy); no saturation/contrast push any more.
   return data;
 }
 function makeCandidate(aspect, rng){
-  var r = 0.058 + rng() * 0.028;
+  var r = 0.05 + rng() * 0.024;              // diameter ~10-15% of width
   var ry = r * aspect;
   var x = r + 0.012 + rng() * Math.max(0.01, 1 - 2 * r - 0.024);
   var y = ry + 0.012 + rng() * Math.max(0.01, 1 - 2 * ry - 0.024);
+  var kind = pickDiffKind(rng);
+  var dir = rng() < 0.5 ? -1 : 1;
+  var ang = rng() * Math.PI * 2;
+  // Clone source: nearby texture, just outside the patch, so the
+  // copied pattern plausibly continues the surroundings. dx is in
+  // width units, dy in height units (the old shift convention).
+  var cloneDist = (1.75 + rng() * 0.55) * r;
+  var dx = Math.cos(ang) * cloneDist;
+  var dy = Math.sin(ang) * cloneDist * aspect;
+  if(x + dx < r + 0.01 || x + dx > 1 - r - 0.01) dx = -dx;
+  if(y + dy < ry + 0.01 || y + dy > 1 - ry - 0.01) dy = -dy;
   return { x:+x.toFixed(4), y:+y.toFixed(4), r:+r.toFixed(4),
-    type: DIFF_TYPES[Math.floor(rng() * DIFF_TYPES.length)],
-    hue: Math.floor(70 + rng() * 160),
-    dx: +((rng() < 0.5 ? -1 : 1) * (0.10 + rng() * 0.12)).toFixed(4),
-    dy: +((rng() < 0.5 ? -1 : 1) * (0.10 + rng() * 0.12)).toFixed(4) };
+    type: kind.type, mode: kind.mode,
+    hue: dir * 40,                            // marker: |hue|<=60 is new-style
+    dx: +dx.toFixed(4), dy: +dy.toFixed(4),
+    dir: dir, ang: +ang.toFixed(3), amt: 0.55,
+    seed: Math.floor(rng() * 1000000000),
+    squash: +(0.78 + rng() * 0.22).toFixed(3),
+    rot: +(rng() * Math.PI).toFixed(3) };
 }
 function separatedFromAll(cand, accepted, aspect){
   for(var i = 0; i < accepted.length; i++){
@@ -450,9 +551,12 @@ function separatedFromAll(cand, accepted, aspect){
   }
   return true;
 }
-// scoreFn(candidate) -> {mean, strong} measured on the real photo.
-// Retries random spots/types, then every type at the best spot, then a
-// systematic grid, until a candidate clears the visibility floor.
+// scoreFn(candidate) -> {mean, strong, texture} measured on the real
+// photo (it also calibrates cand.amt into the target window). Search
+// random spots/kinds, then every kind at the best spot, then a
+// systematic grid, until a candidate is visible AND natural. A
+// minimum number of spots is always sampled so the first passable
+// blotch does not win over a subtler spot a few tries later.
 function placeDiffsVerified(count, aspect, rng, scoreFn){
   var diffs = [];
   function consider(cand, best){
@@ -460,43 +564,65 @@ function placeDiffsVerified(count, aspect, rng, scoreFn){
     var m = scoreFn(cand);
     cand.vis = Math.round(m.mean);
     cand.visStrong = +m.strong.toFixed(2);
-    var score = m.mean + m.strong * 25;
-    // a visible candidate always beats an invisible one, even if the
-    // invisible one scored higher on mean alone (e.g. huge mean but
-    // only a sliver of pixels changed)
-    var better = !best ||
-      (isVisibleDiff(m) && !isVisibleDiff(best.metric)) ||
-      (isVisibleDiff(m) === isVisibleDiff(best.metric) && score > best.score);
-    if(better) best = { cand: cand, metric: m, score: score };
+    cand.visTex = +(m.texture || 0).toFixed(1);
+    cand.visHot = +(m.hot || 0).toFixed(2);
+    var q = diffQuality(m);
+    // variety: penalise kinds already used in this image, plus a
+    // seeded jitter so near-equal spots do not always resolve the
+    // same way — five diffs should not all be the same trick
+    var repeats = 0;
+    for(var i = 0; i < diffs.length; i++){
+      if(diffs[i].type === cand.type && (diffs[i].mode || "") === (cand.mode || ""))
+        repeats++;
+      // mild spread preference so diffs do not all cluster in the
+      // one textured band of the photo
+      var sdx = cand.x - diffs[i].x, sdy = (cand.y - diffs[i].y) / aspect;
+      var sdist = Math.sqrt(sdx * sdx + sdy * sdy);
+      if(sdist < 0.30) q.score -= (0.30 - sdist) * 35;
+    }
+    q.score -= repeats * 16;
+    q.score += (((cand.seed || 0) % 1000) / 1000 - 0.5) * 7;
+    if(!best || q.tier > best.q.tier ||
+       (q.tier === best.q.tier && q.score > best.q.score))
+      best = { cand: cand, metric: m, q: q };
     return best;
   }
   for(var slot = 0; slot < count; slot++){
     var best = null, tries;
-    for(tries = 0; tries < 260 && !(best && isVisibleDiff(best.metric)); tries++)
+    for(tries = 0; tries < 150; tries++){
       best = consider(makeCandidate(aspect, rng), best);
-    if(best && !isVisibleDiff(best.metric)){
-      // same spot, every other alteration type (e.g. bright on a dark
-      // patch, dark on a bright one) before giving up on the spot
-      for(var t = 0; t < DIFF_TYPES.length && !isVisibleDiff(best.metric); t++){
-        if(DIFF_TYPES[t] === best.cand.type) continue;
-        var alt = Object.assign({}, best.cand, { type: DIFF_TYPES[t] });
+      if(tries >= 17 && best && isNaturalDiff(best.metric) &&
+         best.metric.mean <= 30) break;
+    }
+    if(best && !isNaturalDiff(best.metric)){
+      // same spot, every other kind (clone over a small object, bright
+      // on a dark patch, hue the other way, ...) before moving on
+      var spot = best.cand;
+      for(var t = 0; t < DIFF_TYPES.length && !isNaturalDiff(best.metric); t++){
+        var alt = Object.assign({}, spot, { type: DIFF_TYPES[t],
+          mode: DIFF_TYPES[t] === "shift" ? "clone" : "" });
         best = consider(alt, best);
       }
+      if(!isNaturalDiff(best.metric))
+        best = consider(Object.assign({}, spot,
+          { type: "hue", mode: "", dir: -(spot.dir || 1) }), best);
     }
-    if(!best || !isVisibleDiff(best.metric)){
+    if(!best || !isNaturalDiff(best.metric)){
       // systematic grid sweep so a mostly-uniform photo still yields a
-      // visible diff somewhere (dark on bright, bright on dark, ...)
+      // visible diff somewhere, preferring a natural one
       outer:
-      for(var gy = 0; gy < 5; gy++){
-        for(var gx = 0; gx < 5; gx++){
+      for(var gy = 0; gy < 4; gy++){
+        for(var gx = 0; gx < 4; gx++){
           for(var gt = 0; gt < DIFF_TYPES.length; gt++){
             var gc = makeCandidate(aspect, rng);
             var gry = gc.r * aspect;
-            gc.x = +(gc.r + 0.02 + gx * (1 - 2 * gc.r - 0.04) / 4).toFixed(4);
-            gc.y = +(gry + 0.02 + gy * Math.max(0.01, 1 - 2 * gry - 0.04) / 4).toFixed(4);
+            gc.x = +(gc.r + 0.02 + gx * (1 - 2 * gc.r - 0.04) / 3).toFixed(4);
+            gc.y = +(gry + 0.02 + gy * Math.max(0.01, 1 - 2 * gry - 0.04) / 3).toFixed(4);
             gc.type = DIFF_TYPES[gt];
+            if(gc.type === "shift" && gc.mode !== "nudge") gc.mode = "clone";
+            if(gc.type !== "shift") gc.mode = "";
             best = consider(gc, best);
-            if(best && isVisibleDiff(best.metric)) break outer;
+            if(best && isNaturalDiff(best.metric)) break outer;
           }
         }
       }
@@ -1492,10 +1618,12 @@ function loadRoundImage(rd){
     show(dataUrl);
   }).catch(function(e){ showError(e.message); });
 }
-/* Programmatic alteration: each diff is a feathered circular patch.
-   The same makeDiffPatch() is used to verify a candidate on the real
-   pixels before the round starts and to render it during play, so what
-   was verified is exactly what players see. */
+/* Programmatic alteration: each diff is an irregular feathered patch
+   whose content keeps the photo's own texture (nearby clone, small
+   nudge, mirror, luminance-preserving hue, gentle gamma, softening).
+   The same makeDiffPatch() verifies a candidate on the real pixels
+   before the round starts and renders it during play, so what was
+   verified is exactly what players see. */
 function makeDiffPatch(src, w, h, d, feather){
   var rPx = d.r * w;
   var size = Math.max(2, Math.ceil(rPx * 2));
@@ -1504,37 +1632,45 @@ function makeDiffPatch(src, w, h, d, feather){
   patch.width = patch.height = size;
   var p = patch.getContext("2d");
   p.imageSmoothingEnabled = true;
+  var amt = clampAmt(d);
+  var dir = d.dir || (d.hue < 0 ? -1 : 1);
   if(d.type === "flip"){
     p.translate(size, 0); p.scale(-1, 1);
     p.drawImage(src, sx, sy, size, size, 0, 0, size, size);
     p.setTransform(1, 0, 0, 1, 0, 0);
   } else if(d.type === "shift"){
-    var srcX = Math.max(0, Math.min(w - size, sx + d.dx * w));
-    var srcY = Math.max(0, Math.min(h - size, sy + d.dy * h));
+    var off = diffSourceOffset(d, w, h);
+    var srcX = Math.max(0, Math.min(w - size, sx + off.ox));
+    var srcY = Math.max(0, Math.min(h - size, sy + off.oy));
     p.drawImage(src, srcX, srcY, size, size, 0, 0, size, size);
   } else {
     p.drawImage(src, sx, sy, size, size, 0, 0, size, size);
   }
   if(d.type === "blur"){
+    // soften: blend toward a downscaled copy, keeping some detail
     var small = document.createElement("canvas");
-    var ss = Math.max(4, Math.round(size * 0.18));
+    var ss = Math.max(4, Math.round(size * (0.46 - 0.20 * amt)));
     small.width = small.height = ss;
     small.getContext("2d").drawImage(patch, 0, 0, ss, ss);
-    p.clearRect(0, 0, size, size);
+    p.globalAlpha = Math.min(0.90, 0.45 + 0.40 * amt);
     p.drawImage(small, 0, 0, size, size);
+    p.globalAlpha = 1;
   }
-  if(d.type === "hue" || d.type === "dark" || d.type === "bright" || d.type === "blur"){
+  if(d.type === "hue" || d.type === "dark" || d.type === "bright"){
     var imgData = p.getImageData(0, 0, size, size);
-    transformPatchPixels(imgData.data, d.type, d.hue);
+    transformPatchPixels(imgData.data, d.type, d.hue, amt, dir);
     p.putImageData(imgData, 0, 0);
   }
   if(feather){
-    p.globalCompositeOperation = "destination-in";
-    var grad = p.createRadialGradient(size/2, size/2, rPx * 0.62, size/2, size/2, rPx);
-    grad.addColorStop(0, "rgba(0,0,0,1)");
-    grad.addColorStop(1, "rgba(0,0,0,0)");
-    p.fillStyle = grad;
-    p.fillRect(0, 0, size, size);
+    var masked = p.getImageData(0, 0, size, size);
+    var data = masked.data, shape = diffShapeParams(d), c = size / 2;
+    for(var yy = 0; yy < size; yy++){
+      for(var xx = 0; xx < size; xx++){
+        var alpha = diffMaskAlpha(shape, xx + 0.5 - c, yy + 0.5 - c, rPx);
+        if(alpha < 1) data[(yy * size + xx) * 4 + 3] *= alpha;
+      }
+    }
+    p.putImageData(masked, 0, 0);
   }
   return { patch: patch, sx: sx, sy: sy, size: size, rPx: rPx };
 }
@@ -1549,20 +1685,64 @@ function drawAltered(img, diffs){
     ctx.drawImage(made.patch, made.sx, made.sy);
   });
 }
-/* Measure how different a candidate patch really is from the original
-   photo at that spot (core of the circle, where the feather is opaque). */
+/* Measure how different a candidate really looks from the original at
+   that spot: the feathered patch composited over the photo, core of
+   the mask. This is the players' view, not the raw patch. */
+function measureCandidate(analysis, aw, ah, cand){
+  var made = makeDiffPatch(analysis, aw, ah, cand, true);
+  var comp = document.createElement("canvas");
+  comp.width = comp.height = made.size;
+  var cctx = comp.getContext("2d");
+  cctx.drawImage(analysis, made.sx, made.sy, made.size, made.size,
+    0, 0, made.size, made.size);
+  var origData = cctx.getImageData(0, 0, made.size, made.size).data;
+  cctx.drawImage(made.patch, 0, 0);
+  var altData = cctx.getImageData(0, 0, made.size, made.size).data;
+  var metric = diffMetricFromPixels(origData, altData, made.size, made.rPx);
+  metric.type = cand.type;
+  // texture gradient is per-pixel, so normalise to the 360px scale
+  // the threshold was tuned at, whatever the analysis width is
+  metric.texture *= aw / 360;
+  return metric;
+}
+/* Calibrate strength per diff: try amt, measure, then strengthen a
+   too-weak alteration or weaken a too-strong one, keeping the best
+   landing in the visible-but-natural window. Clone and mirror have
+   no strength knob; their spot/kind is chosen by the search instead.
+   The calibrated amt is stored on the diff, so every phone renders
+   exactly the verified strength. */
 function scoreCandidate(analysis, aw, ah, cand){
-  var made = makeDiffPatch(analysis, aw, ah, cand, false);
-  var orig = document.createElement("canvas");
-  orig.width = orig.height = made.size;
-  var octx = orig.getContext("2d");
-  octx.drawImage(analysis, made.sx, made.sy, made.size, made.size, 0, 0, made.size, made.size);
-  var origData = octx.getImageData(0, 0, made.size, made.size).data;
-  var altData = made.patch.getContext("2d").getImageData(0, 0, made.size, made.size).data;
-  return diffMetricFromPixels(origData, altData, made.size, made.rPx);
+  var calibratable = cand.type === "hue" || cand.type === "dark" ||
+    cand.type === "bright" || cand.type === "blur" ||
+    (cand.type === "shift" && cand.mode === "nudge");
+  if(!calibratable){ cand.amt = 0.55; return measureCandidate(analysis, aw, ah, cand); }
+  var amt = 0.55, best = null;
+  for(var i = 0; i < 4; i++){
+    cand.amt = +amt.toFixed(3);
+    var m = measureCandidate(analysis, aw, ah, cand);
+    var q = diffQuality(m);
+    if(!best || q.tier > best.q.tier ||
+       (q.tier === best.q.tier && q.score > best.q.score))
+      best = { amt: cand.amt, metric: m, q: q };
+    if(isNaturalDiff(m) && m.mean >= 13 && m.mean <= 28 && m.strong >= 0.30) break;
+    // a flat spot stays a blob at any strength; let the search move on
+    if((m.texture || 0) < DIFF_MIN_TEXTURE && m.mean >= 13 && m.mean <= 30) break;
+    var next = amt;
+    if(m.mean < 13) next = amt * 1.4;
+    else if(m.mean > 30) next = amt * 0.7;
+    else if(cand.type === "hue" && (m.hot || 0) > DIFF_MAX_HOT) next = amt * 0.75;
+    else if(cand.type === "hue" && (m.chroma || 0) > 105 && amt > 0.34) next = amt * 0.8;
+    else if(m.strong < 0.30) next = amt * 1.25;
+    else break;
+    next = Math.max(0.22, Math.min(1.15, next));
+    if(Math.abs(next - amt) < 0.01) break;
+    amt = next;
+  }
+  cand.amt = best.amt;
+  return best.metric;
 }
 function verifiedDiffsForImage(img, count, aspect, rng){
-  var aw = Math.min(360, img.naturalWidth || img.width);
+  var aw = Math.min(540, img.naturalWidth || img.width);
   var ah = Math.max(1, Math.round(aw / aspect));
   var analysis = document.createElement("canvas");
   analysis.width = aw; analysis.height = ah;
@@ -1571,8 +1751,12 @@ function verifiedDiffsForImage(img, count, aspect, rng){
     return scoreCandidate(analysis, aw, ah, cand);
   });
   diffs.forEach(function(d, i){
-    logLine("錯處" + (i + 1) + " " + d.type + " 差異量=" + d.vis +
-      " 強變化比例=" + d.visStrong + (isVisibleDiff({mean:d.vis, strong:d.visStrong}) ? " ✓睇得出" : " ⚠偏弱"));
+    var m = { type: d.type, mean: d.vis, strong: d.visStrong,
+      texture: d.visTex, hot: d.visHot };
+    logLine("錯處" + (i + 1) + " " + d.type + (d.mode ? "/" + d.mode : "") +
+      " 差異量=" + d.vis + " 強變化比例=" + d.visStrong + " 紋理=" + d.visTex +
+      (isNaturalDiff(m) ? " ✓自然又睇得出"
+        : isVisibleDiff(m) ? " ⚠睇得出但偏強/偏平" : " ⚠偏弱"));
   });
   return diffs;
 }
