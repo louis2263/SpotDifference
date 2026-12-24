@@ -304,7 +304,7 @@ input[type=range]{width:100%;height:44px;accent-color:var(--gold);margin:0;}
 <div id="version"></div>
 <script>
 "use strict";
-var VERSION = "v2026.12.24.5";
+var VERSION = "v2026.12.24.6";
 document.getElementById("version").textContent = VERSION;
 
 /* ================= pure logic (harness-tested) ================= */
@@ -1468,6 +1468,51 @@ function destructiveClickDecision(pageShownAt, armedAt, nowMs){
   if(armedAt && nowMs - armedAt <= LEAVE_CONFIRM_MS) return "confirmed";
   return "arm";
 }
+/* ---- joining a room (v2026.12.24.6) ----
+   Fong (host, room 4919, lobby, 1 player) created fine, but FAI's
+   phone joining 4919 failed instantly with the generic message.
+   Not leftover old rooms: the join transaction's update function
+   first runs on the guest phone's LOCAL value, which is null (that
+   phone never listened to the room), and the old code returned
+   undefined on null — aborting the transaction before Firebase
+   ever re-ran it with the server's real room. Fix: never abort.
+   A null local cur is returned as-is (null): if the server really
+   has the room, its value differs from the null this run was based
+   on, so Firebase re-runs the update with the real room; if the
+   server really has nothing, writing null over nothing is a no-op
+   and the committed snapshot says not-found. A validation failure
+   likewise returns cur unchanged (a no-op commit), and the result
+   is judged from the committed snapshot, with a distinct message
+   per reason instead of one generic guess. */
+function joinCheck(room, name){
+  if(!room || typeof room !== "object" || !room.hostId || !room.players)
+    return "not-found";
+  if(room.phase !== "lobby") return "started";
+  var ids = Object.keys(room.players);
+  for(var i = 0; i < ids.length; i++)
+    if(room.players[ids[i]] && room.players[ids[i]].name === name)
+      return "dup-name";
+  if(ids.length >= 8) return "full";
+  return "ok";
+}
+function joinErrorMessage(reason){
+  if(reason === "not-found") return "搵唔到呢間房，檢查房號啱唔啱";
+  if(reason === "started") return "呢局已經開始咗，等下一局先入啦";
+  if(reason === "dup-name") return "已經有人用呢個名，改個名再入";
+  if(reason === "full") return "間房滿咗（最多 8 人）";
+  return "入房失敗，再試一次";
+}
+// Reducer for the join transaction. Always returns a value (never
+// undefined = abort): cur unchanged when joining is not allowed or
+// cur is the not-yet-synced local null, otherwise cur with the new
+// player added.
+function joinRoomReducer(cur, pid, name, nowMs){
+  if(!cur || typeof cur !== "object") return cur;
+  if(cur.players && cur.players[pid]) return cur;  // already in
+  if(joinCheck(cur, name) !== "ok") return cur;
+  cur.players[pid] = { name: name, score: 0, joinedAt: nowMs, online: true };
+  return cur;
+}
 //PURE-END
 
 /* ================= helpers ================= */
@@ -1862,34 +1907,63 @@ $("btn-join").addEventListener("click", function(){
   joinRoom(name, code).then(function(){ $("btn-join").disabled = false; },
     function(e){ $("btn-join").disabled = false; showError(e.message); });
 });
-function joinRoom(name, code){
+function joinRoom(name, code, attempt){
+  attempt = attempt || 0;
   var ref = db.ref(roomPath(code));
-  logLine("入房嘗試 房號=" + code);
-  // server pre-read first so the transaction does not judge on empty local data
+  logLine("入房嘗試 房號=" + code + " 名=" + name +
+    (attempt ? "（第 " + (attempt + 1) + " 次）" : ""));
+  // Server pre-read first: distinct errors up front, and proof the
+  // room exists before the transaction (whose first run may still
+  // see the guest phone's empty local value — see joinRoomReducer).
   return withTimeout(ref.once("value"), 10000, "入房").then(function(snap){
     var cur = snap.val();
-    if(!cur || !cur.hostId || !cur.players)
-      throw new Error("搵唔到呢間房，檢查房號啱唔啱");
-    if(cur.phase !== "lobby") throw new Error("呢局已經開始咗，等下一局先入啦");
-    var names = Object.keys(cur.players).map(function(k){ return cur.players[k].name; });
-    if(names.indexOf(name) >= 0) throw new Error("已經有人用呢個名，改個名再入");
-    if(names.length >= 8) throw new Error("間房滿咗（最多 8 人）");
+    var check = joinCheck(cur, name);
+    logLine("入房預讀 房號=" + code + " 結果=" + check +
+      (cur && cur.players ? " phase=" + cur.phase +
+        " 人數=" + Object.keys(cur.players).length : "（server 冇呢間房）"));
+    if(check !== "ok") throw new Error(joinErrorMessage(check));
     var pid = newId();
+    var runs = 0;
     return withTimeout(ref.transaction(function(roomCur){
-      if(!roomCur || typeof roomCur !== "object") return;  // abort, never delete
-      if(!roomCur.hostId) return roomCur;                  // judge from committed
-      if(roomCur.phase !== "lobby") return roomCur;
-      roomCur.players = roomCur.players || {};
-      if(Object.keys(roomCur.players).length >= 8) return roomCur;
-      roomCur.players[pid] = { name: name, score: 0, joinedAt: Date.now(), online: true };
-      return roomCur;
+      runs++;
+      if(!roomCur || typeof roomCur !== "object"){
+        // Local value not synced yet. Do NOT abort (returning
+        // undefined was the .5 bug: the transaction died here and
+        // never saw the server's room) and do not call it
+        // not-found: return cur so Firebase re-runs this with the
+        // server's real value.
+        logLine("入房 transaction 第" + runs + "跑 cur=null" +
+          "（本地未同步，唔 abort，等 server 重跑）");
+        return roomCur;
+      }
+      var verdict = (roomCur.players && roomCur.players[pid]) ? "already-in"
+        : joinCheck(roomCur, name);
+      logLine("入房 transaction 第" + runs + "跑 phase=" + roomCur.phase +
+        " 人數=" + Object.keys(roomCur.players || {}).length +
+        " 判定=" + verdict);
+      return joinRoomReducer(roomCur, pid, name, Date.now());
     }), 10000, "入房").then(function(res){
       var committed = res.snapshot.val();
-      if(!committed || !committed.players || !committed.players[pid])
-        throw new Error("入房失敗，間房可能啱啱開始咗或者滿咗，再試一次");
-      me = { id: pid, name: name };
-      enterRoom(code);
-      logLine("入房成功 房號=" + code);
+      var inRoom = !!(committed && committed.players && committed.players[pid]);
+      logLine("入房 transaction 完成 committed=" + res.committed +
+        " 跑咗" + runs + "次 自己喺房=" + inRoom +
+        (committed && committed.players ? " phase=" + committed.phase +
+          " 人數=" + Object.keys(committed.players).length : "（committed 冇房）"));
+      if(inRoom){
+        me = { id: pid, name: name };
+        enterRoom(code);
+        logLine("入房成功 房號=" + code);
+        return;
+      }
+      // Judge the failure from the committed snapshot, distinctly.
+      var reason = joinCheck(committed, name);
+      if(reason === "ok" && attempt < 1){
+        // Room still joinable but we are not in it (a lost race):
+        // one automatic retry before bothering the player.
+        logLine("入房未入到但間房仲入得，自動再試一次");
+        return joinRoom(name, code, attempt + 1);
+      }
+      throw new Error(joinErrorMessage(reason));
     });
   });
 }
