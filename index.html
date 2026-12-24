@@ -304,7 +304,7 @@ input[type=range]{width:100%;height:44px;accent-color:var(--gold);margin:0;}
 <div id="version"></div>
 <script>
 "use strict";
-var VERSION = "v2026.12.24.4";
+var VERSION = "v2026.12.24.5";
 document.getElementById("version").textContent = VERSION;
 
 /* ================= pure logic (harness-tested) ================= */
@@ -1433,6 +1433,41 @@ function isNewGameSnapshot(prev, room){
   return prev.phase === "finished" &&
     (room.phase === "lobby" || room.phase === "upload");
 }
+/* ---- no auto-leave at settlement (v2026.12.24.5) ----
+   Fong played to the end (round 4/4, 8/8 found), the result page
+   appeared with 再玩/散場， and the same second the host phone
+   logged 房主離開，刪房 and everyone was thrown out — without the
+   host pressing 散場 (that press logs its own line first, and it
+   is absent; 已離開房間 proves leaveRoom(false), i.e. a leave
+   BUTTON fired). The final board tap lands where 離開房間 sits on
+   the result page that replaces the board under the finger, so a
+   tap-through / ghost click pressed it. Defences, in order:
+   1. clicks on leave/dismiss/again within PAGE_SWITCH_GUARD_MS of
+      a page switch are ignored (the tap belonged to the old page);
+   2. leave/dismiss then need a second confirming tap on the same
+      button within LEAVE_CONFIRM_MS — one stray click only arms;
+   3. leaveRoom itself refuses any source that is not an explicit
+      button press or the room-gone snapshot, so no cleanup, route
+      or watchdog path can ever leave/delete the room by itself.
+   End-of-game cleanup deletes the photos node only; the room
+   stays on the result page until the host presses 再玩 or 散場. */
+var PAGE_SWITCH_GUARD_MS = 1200;
+var LEAVE_CONFIRM_MS = 4000;
+var LEAVE_SOURCES = ["btn-leave-lobby", "btn-leave-upload",
+  "btn-leave-game", "btn-leave-result", "btn-dismiss",
+  "room-gone-snapshot"];
+function isExplicitLeaveSource(source){
+  return LEAVE_SOURCES.indexOf(source) >= 0;
+}
+// Decision for one leave/dismiss click: "blocked-page-switch" (tap
+// belonged to the previous page), "arm" (first deliberate tap, ask
+// for confirmation), or "confirmed" (second tap in time: leave).
+function destructiveClickDecision(pageShownAt, armedAt, nowMs){
+  if(nowMs - pageShownAt < PAGE_SWITCH_GUARD_MS)
+    return "blocked-page-switch";
+  if(armedAt && nowMs - armedAt <= LEAVE_CONFIRM_MS) return "confirmed";
+  return "arm";
+}
 //PURE-END
 
 /* ================= helpers ================= */
@@ -1455,9 +1490,82 @@ function showError(msg){
   errorTimer = setTimeout(function(){ bar.classList.remove("show"); }, 6000);
 }
 function toast(msg){ $("toast").textContent = msg || ""; }
+/* Page-switch tap-through guard (v2026.12.24.5): remember when the
+   visible page last changed. A click landing on leave/dismiss/again
+   within PAGE_SWITCH_GUARD_MS of the switch belonged to the old
+   page (the last board tap, where 離開房間 now sits) and is ignored.
+   Leave/dismiss additionally need a second confirming tap. */
+var currentPageId = "page-cover";
+var pageShownAt = Date.now();
+var leaveArmedId = null, leaveArmedAt = 0, leaveArmTimer = null;
+var LEAVE_BTN_LABELS = {
+  "btn-leave-lobby": "離開房間", "btn-leave-upload": "離開房間",
+  "btn-leave-game": "離開", "btn-leave-result": "離開房間",
+  "btn-dismiss": "散場（刪房，大家一齊走）"
+};
+var LEAVE_BTN_ARM_LABELS = {
+  "btn-leave-lobby": "再撳一次確認離開房間",
+  "btn-leave-upload": "再撳一次確認離開房間",
+  "btn-leave-game": "再撳確認離開",
+  "btn-leave-result": "再撳一次確認離開房間",
+  "btn-dismiss": "再撳一次確認散場（刪房）"
+};
+function resetLeaveArms(){
+  if(leaveArmedId && $(leaveArmedId))
+    $(leaveArmedId).textContent = LEAVE_BTN_LABELS[leaveArmedId];
+  leaveArmedId = null; leaveArmedAt = 0;
+  clearTimeout(leaveArmTimer); leaveArmTimer = null;
+}
+// Returns true only when this click may really leave/dismiss.
+function guardLeaveClick(btnId){
+  var now = Date.now();
+  var armedAt = leaveArmedId === btnId ? leaveArmedAt : 0;
+  var decision = destructiveClickDecision(pageShownAt, armedAt, now);
+  if(decision === "blocked-page-switch"){
+    logLine("忽略撳掣（轉頁穿透保護）來源=" + btnId + " 頁=" +
+      currentPageId + " 轉頁後 " + (now - pageShownAt) +
+      "ms，唔離開唔刪房");
+    showError("啱啱轉頁，嗰下撳掣已忽略；真係要離開／散場，請再撳一次");
+    return false;
+  }
+  if(decision === "arm"){
+    resetLeaveArms();
+    leaveArmedId = btnId; leaveArmedAt = now;
+    $(btnId).textContent = LEAVE_BTN_ARM_LABELS[btnId];
+    logLine("離開／散場第一次撳（來源=" + btnId +
+      "）：等第二次確認，唔會即刻走");
+    leaveArmTimer = setTimeout(function(){
+      if(leaveArmedId === btnId){
+        resetLeaveArms();
+        logLine("離開／散場確認逾時取消（來源=" + btnId + "），留喺原地");
+      }
+    }, LEAVE_CONFIRM_MS);
+    return false;
+  }
+  logLine("離開／散場第二次確認（來源=" + btnId + "）");
+  resetLeaveArms();
+  return true;
+}
+// For non-destructive decisions that must still not fire from a
+// tap-through (再玩一局）: block only the page-switch window.
+function guardPageSwitchClick(btnId){
+  var now = Date.now();
+  if(now - pageShownAt < PAGE_SWITCH_GUARD_MS){
+    logLine("忽略撳掣（轉頁穿透保護）來源=" + btnId + " 頁=" +
+      currentPageId + " 轉頁後 " + (now - pageShownAt) + "ms");
+    showError("啱啱轉頁，嗰下撳掣已忽略；真係要撳，請再撳一次");
+    return false;
+  }
+  return true;
+}
 function showPage(id){
   var pages = document.querySelectorAll(".page");
   for(var i = 0; i < pages.length; i++) pages[i].classList.toggle("active", pages[i].id === id);
+  if(id !== currentPageId){
+    currentPageId = id;
+    pageShownAt = Date.now();
+    resetLeaveArms();
+  }
   window.scrollTo(0, 0);
 }
 function withTimeout(promise, ms, label){
@@ -1768,7 +1876,8 @@ function joinRoom(name, code){
     if(names.length >= 8) throw new Error("間房滿咗（最多 8 人）");
     var pid = newId();
     return withTimeout(ref.transaction(function(roomCur){
-      if(!roomCur || !roomCur.hostId) return roomCur;      // judge from committed
+      if(!roomCur || typeof roomCur !== "object") return;  // abort, never delete
+      if(!roomCur.hostId) return roomCur;                  // judge from committed
       if(roomCur.phase !== "lobby") return roomCur;
       roomCur.players = roomCur.players || {};
       if(Object.keys(roomCur.players).length >= 8) return roomCur;
@@ -1799,8 +1908,23 @@ function enterRoom(code){
     catch(e){ showError("畫面更新出錯：" + e.message); logLine("snapshot error " + e.stack); }
   }, function(err){ showError("連線出錯：" + err.message); });
 }
-function leaveRoom(silent){
+function leaveRoom(silent, source){
+  // Only an explicit button press (guarded + confirmed) or the
+  // room-gone snapshot may leave. Cleanup, routing and the watchdog
+  // must never throw anyone out of a finished game by themselves
+  // (v2026.12.24.5): an unknown source is refused and logged.
+  if(!isExplicitLeaveSource(source)){
+    logLine("拒絕自動離開：來源=" + (source || "（冇來源）") +
+      " phase=" + (room ? room.phase : "冇房") + " 頁=" + currentPageId +
+      "，留喺原地唔刪房");
+    return;
+  }
   var wasHost = isHost(), code = roomCode;
+  logLine("離開觸發 來源=" + source + " phase=" +
+    (room ? room.phase : "冇房") + " 頁=" + currentPageId + " " +
+    (wasHost ? "房主機（會刪房）" : "客人機（只移除自己）") +
+    " 房號=" + (code || "—"));
+  resetLeaveArms();
   if(roomRef){
     roomRef.off();
     if(me) roomRef.child("players/" + me.id).onDisconnect().cancel();
@@ -1828,8 +1952,11 @@ function leaveRoom(silent){
 }
 ["btn-leave-lobby","btn-leave-upload","btn-leave-game","btn-leave-result"].forEach(function(id){
   $(id).addEventListener("click", function(){
+    // Page-switch tap-through is ignored and the first deliberate
+    // tap only arms confirmation; the second tap really leaves.
+    if(!guardLeaveClick(id)) return;
     if(solo){ solo = null; renderedRoundKey = ""; stopCountdown(); showPage("page-entry"); return; }
-    leaveRoom(false);
+    leaveRoom(false, id);
   });
 });
 
@@ -1837,7 +1964,7 @@ function leaveRoom(silent){
 function onRoomSnapshot(raw){
   var r = normalizeRoom(raw);
   if(!r || !r.hostId){
-    if(roomCode){ showError("間房已經散咗（房主離開或者完局清理）"); leaveRoom(true); }
+    if(roomCode){ showError("間房已經散咗（房主散場或者離開）"); leaveRoom(true, "room-gone-snapshot"); }
     return;
   }
   var prevMark = lastRoomMark;
@@ -2059,7 +2186,7 @@ function handleFile(input){
         // resurrecting last game's count in the new game. The
         // replay transaction and this one serialise on the room.
         return withTimeout(roomRef.transaction(function(cur){
-          if(!cur || typeof cur !== "object") return cur;
+          if(!cur || typeof cur !== "object") return;   // abort, never delete
           if(cur.phase !== "upload" || (cur.gameSeq || 0) !== seqAtPick)
             return cur;
           cur.photosMeta = cur.photosMeta || {};
@@ -2359,7 +2486,8 @@ $("btn-start").addEventListener("click", function(){
       attempt++;
       logLine("開局寫入 第" + attempt + "次嘗試");
       return withTimeout(roomRef.transaction(function(cur){
-        if(!cur || cur.phase !== "upload") return cur;
+        if(!cur || typeof cur !== "object") return;   // abort, never delete
+        if(cur.phase !== "upload") return cur;
         Object.keys(cur.players || {}).forEach(function(k){ cur.players[k].score = 0; });
         var prepEndsAt = Date.now() + 3000;
         cur.game = { round: 1, rounds: rounds, found: {}, hintVotes: {},
@@ -3203,6 +3331,9 @@ window.addEventListener("online", function(){
 function cleanupPhotosOnce(){
   if(cleanedPhotos || !photosRef || !room) return;
   cleanedPhotos = true;
+  // Photos only, never the room: settlement stays until the host
+  // presses 再玩一局 or 散場 (v2026.12.24.5).
+  logLine("完局清理排程：只刪相片節點，房間保留等房主撳再玩／散場");
   var ref = photosRef, seq = room.gameSeq || 0, gen = localGameGen;
   setTimeout(function(){
     // If a replay already began, this delayed delete must not land
@@ -3214,7 +3345,7 @@ function cleanupPhotosOnce(){
       return;
     }
     ref.remove().then(function(){
-      logLine("完局清理：相片已刪除");
+      logLine("完局清理：相片已刪除（房間冇刪，結算頁停留等房主決定）");
     }).catch(function(e){ logLine("清理相片失敗 " + e.message); });
   }, 1500);
 }
@@ -3241,13 +3372,17 @@ function renderResult(){
   $("again-wait").style.display = host ? "none" : "";
   if(!renderResult._logged){
     renderResult._logged = true;
-    logLine("結算頁顯示 " + (host ? "房主機：再玩/散場掣已出現" : "客人機：等房主決定"));
+    logLine("結算頁顯示 " + (host ? "房主機：再玩/散場掣已出現" : "客人機：等房主決定") +
+      "（轉頁穿透保護 " + (PAGE_SWITCH_GUARD_MS / 1000) +
+      " 秒，離開／散場要撳兩下確認，唔會自動走）");
   }
   if(!renderResult._sung){ renderResult._sung = true;
     try{ sndWin(); }catch(e){ logLine("勝利聲失敗：" + e.message); } }
 }
 $("btn-again").addEventListener("click", function(){
   audio();
+  // A board tap-through must not start the next game either.
+  if(!guardPageSwitchClick("btn-again")) return;
   if(solo){ startSolo(); return; }
   if(!isHost() || !roomRef || replayInFlight) return;
   replayInFlight = true;
@@ -3294,8 +3429,11 @@ $("btn-again").addEventListener("click", function(){
 $("btn-dismiss").addEventListener("click", function(){
   audio();
   if(solo || !isHost()) return;
-  logLine("房主撳散場，刪房");
-  leaveRoom(false);   // host leaving deletes the room and its photos
+  // Tap-through ignored; first deliberate tap only arms, the
+  // second confirming tap really dismisses (v2026.12.24.5).
+  if(!guardLeaveClick("btn-dismiss")) return;
+  logLine("房主撳散場確認，刪房");
+  leaveRoom(false, "btn-dismiss");   // host leaving deletes room+photos
 });
 
 /* ================= solo practice ================= */
