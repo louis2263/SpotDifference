@@ -309,7 +309,7 @@ input[type=range]{width:100%;height:44px;accent-color:var(--gold);margin:0;}
 <div id="version"></div>
 <script>
 "use strict";
-var VERSION = "v2026.12.23.4";
+var VERSION = "v2026.12.24.1";
 document.getElementById("version").textContent = VERSION;
 
 /* ================= pure logic (harness-tested) ================= */
@@ -547,7 +547,9 @@ function separatedFromAll(cand, accepted, aspect){
   for(var i = 0; i < accepted.length; i++){
     var d = accepted[i];
     var dx = cand.x - d.x, dy = (cand.y - d.y) / aspect;
-    if(Math.sqrt(dx*dx + dy*dy) < (cand.r + d.r) * 1.18) return false;
+    // region diffs carry sepR (their bounding extent); patches use r
+    var cr = cand.sepR || cand.r, dr = d.sepR || d.r;
+    if(Math.sqrt(dx*dx + dy*dy) < (cr + dr) * 1.18) return false;
   }
   return true;
 }
@@ -557,8 +559,10 @@ function separatedFromAll(cand, accepted, aspect){
 // systematic grid, until a candidate is visible AND natural. A
 // minimum number of spots is always sampled so the first passable
 // blotch does not win over a subtler spot a few tries later.
-function placeDiffsVerified(count, aspect, rng, scoreFn){
-  var diffs = [];
+function placeDiffsVerified(count, aspect, rng, scoreFn, initialDiffs){
+  // initialDiffs: already-accepted diffs (whole-object recolours);
+  // fallback patches must keep clear of them and vary against them
+  var diffs = (initialDiffs || []).slice();
   function consider(cand, best){
     if(!separatedFromAll(cand, diffs, aspect)) return best;
     var m = scoreFn(cand);
@@ -631,6 +635,480 @@ function placeDiffsVerified(count, aspect, rng, scoreFn){
   }
   return diffs;
 }
+/* ---- whole-object recolour (v2026.12.24.1, Fong-approved direction) ----
+   First choice for every diff: find a complete same-colour region in
+   the real photo (a blue awning, an umbrella panel, an orange cat)
+   and recolour the whole region, keeping its light, shade and grain.
+   A region is only used when it passes completeness checks — size in
+   range, solid fill, a boundary that follows a real object edge
+   instead of stopping mid-gradient, few holes, not mostly image
+   border, enough colour for a hue change to read. Anything partial,
+   speckled, too small or too big is discarded and that slot falls
+   back to the texture-preserving patch above; never force a sloppy
+   half-object. The stored diff is type:"hue" + mode:"region" with
+   the seed point and tolerance, so every phone re-derives the same
+   mask from the same photo, and a phone still on the old version
+   renders a visible hue patch at the same spot instead of nothing. */
+var REGION_SEG_W = 360;               // fixed segmentation grid (4:3)
+var REGION_TOLS = [32, 46, 62];       // seed-colour distance tolerances
+var REGION_MIN_AREA = 0.004;          // fraction of the image
+var REGION_MAX_AREA = 0.07;
+var REGION_MIN_MEAN = 16;             // recolour difference window,
+var REGION_MAX_MEAN = 48;             // measured over the region
+var REGION_TARGET_MEAN = 30;
+function makeColorContext(data, W, H){
+  var n = W * H;
+  var rn = new Float32Array(n), gn = new Float32Array(n),
+      bn = new Float32Array(n), lum = new Float32Array(n);
+  for(var i = 0; i < n; i++){
+    var j = i * 4, r = data[j], g = data[j+1], b = data[j+2];
+    var s = r + g + b + 1;
+    rn[i] = r / s; gn[i] = g / s; bn[i] = b / s;
+    lum[i] = 0.299*r + 0.587*g + 0.114*b;
+  }
+  return { data: data, W: W, H: H, rn: rn, gn: gn, bn: bn, lum: lum };
+}
+function seedColorAt(ctx, sx, sy){
+  // 3x3 average weighted to the centre: a seed near the object's edge
+  // must not average in the background behind it
+  var r = 0, g = 0, b = 0, n = 0;
+  for(var y = Math.max(0, sy - 1); y <= Math.min(ctx.H - 1, sy + 1); y++)
+    for(var x = Math.max(0, sx - 1); x <= Math.min(ctx.W - 1, sx + 1); x++){
+      var j = (y * ctx.W + x) * 4, wgt = (x === sx && y === sy) ? 4 : 1;
+      r += ctx.data[j] * wgt; g += ctx.data[j+1] * wgt;
+      b += ctx.data[j+2] * wgt; n += wgt;
+    }
+  r /= n; g /= n; b /= n;
+  var s = r + g + b + 1;
+  return { r: r, g: g, b: b, rn: r / s, gn: g / s, bn: b / s,
+    lum: 0.299*r + 0.587*g + 0.114*b,
+    chroma: Math.max(r, g, b) - Math.min(r, g, b) };
+}
+// Distance from the seed colour: chromaticity dominates, luminance is
+// down-weighted, so the shaded side of the same object still belongs
+// to the region while a differently-coloured neighbour does not.
+function colorDistToSeed(ctx, idx, seed){
+  var dr = ctx.rn[idx] - seed.rn, dg = ctx.gn[idx] - seed.gn,
+      db = ctx.bn[idx] - seed.bn;
+  var chromaTerm = Math.sqrt(dr*dr + dg*dg + db*db) * 340;
+  var lumTerm = (ctx.lum[idx] - seed.lum) * 0.38;
+  return { dist: Math.sqrt(chromaTerm*chromaTerm + lumTerm*lumTerm),
+    chromaTerm: chromaTerm };
+}
+function floodRegion(ctx, sx, sy, seed, tol, maxArea){
+  var W = ctx.W, H = ctx.H;
+  var mask = new Uint8Array(W * H);
+  var start = sy * W + sx;
+  var tol2 = tol * tol;
+  function within(idx){
+    var dr = ctx.rn[idx] - seed.rn, dg = ctx.gn[idx] - seed.gn,
+        db = ctx.bn[idx] - seed.bn;
+    var chromaTerm = Math.sqrt(dr*dr + dg*dg + db*db) * 340;
+    var lumTerm = (ctx.lum[idx] - seed.lum) * 0.38;
+    return chromaTerm*chromaTerm + lumTerm*lumTerm <= tol2;
+  }
+  if(!within(start)) return { mask: mask, area: 0, overflow: false, bbox: null };
+  var stack = [start], area = 0;
+  var minX = sx, maxX = sx, minY = sy, maxY = sy, sumX = 0, sumY = 0;
+  mask[start] = 1;
+  while(stack.length){
+    var idx = stack.pop();
+    area++;
+    var x = idx % W, y = (idx / W) | 0;
+    sumX += x; sumY += y;
+    if(x < minX) minX = x; if(x > maxX) maxX = x;
+    if(y < minY) minY = y; if(y > maxY) maxY = y;
+    if(area > maxArea) return { mask: mask, area: area, overflow: true,
+      bbox: { minX: minX, minY: minY, maxX: maxX, maxY: maxY,
+        area: area, cx: sumX / area, cy: sumY / area } };
+    if(x > 0 && !mask[idx-1] && within(idx-1)){
+      mask[idx-1] = 1; stack.push(idx-1); }
+    if(x < W-1 && !mask[idx+1] && within(idx+1)){
+      mask[idx+1] = 1; stack.push(idx+1); }
+    if(y > 0 && !mask[idx-W] && within(idx-W)){
+      mask[idx-W] = 1; stack.push(idx-W); }
+    if(y < H-1 && !mask[idx+W] && within(idx+W)){
+      mask[idx+W] = 1; stack.push(idx+W); }
+  }
+  return { mask: mask, area: area, overflow: false,
+    bbox: { minX: minX, minY: minY, maxX: maxX, maxY: maxY,
+      area: area, cx: sumX / area, cy: sumY / area } };
+}
+function maskBBox(mask, W, H){
+  var minX = W, minY = H, maxX = -1, maxY = -1, area = 0, sumX = 0, sumY = 0;
+  for(var y = 0; y < H; y++) for(var x = 0; x < W; x++){
+    if(!mask[y*W+x]) continue;
+    area++; sumX += x; sumY += y;
+    if(x < minX) minX = x; if(x > maxX) maxX = x;
+    if(y < minY) minY = y; if(y > maxY) maxY = y;
+  }
+  if(!area) return null;
+  return { minX: minX, minY: minY, maxX: maxX, maxY: maxY, area: area,
+    cx: sumX / area, cy: sumY / area };
+}
+// Fill small enclosed holes (a highlight spot, an eye) so they take
+// the new colour with the object; large holes (something in front of
+// the object, lettering) stay uncoloured and count against the region.
+function cleanRegionMask(mask, W, H, bb0){
+  var bb = bb0 || maskBBox(mask, W, H);
+  if(!bb) return { mask: mask, holeArea: 0, filledArea: 0, bbox: null };
+  var x0 = Math.max(0, bb.minX - 1), x1 = Math.min(W - 1, bb.maxX + 1);
+  var y0 = Math.max(0, bb.minY - 1), y1 = Math.min(H - 1, bb.maxY + 1);
+  var seen = new Uint8Array(W * H), stack = [];
+  function pushOutside(x, y){
+    var idx = y * W + x;
+    if(!mask[idx] && !seen[idx]){ seen[idx] = 1; stack.push(idx); }
+  }
+  for(var x = x0; x <= x1; x++){ pushOutside(x, y0); pushOutside(x, y1); }
+  for(var y = y0; y <= y1; y++){ pushOutside(x0, y); pushOutside(x1, y); }
+  while(stack.length){
+    var idx = stack.pop(), px = idx % W, py = (idx / W) | 0;
+    if(px > x0) pushOutside(px - 1, py);
+    if(px < x1) pushOutside(px + 1, py);
+    if(py > y0) pushOutside(px, py - 1);
+    if(py < y1) pushOutside(px, py + 1);
+  }
+  var out = new Uint8Array(mask), holeArea = 0, filledArea = 0;
+  var fillCap = Math.max(24, bb.area * 0.08);
+  for(var hy = y0; hy <= y1; hy++) for(var hx = x0; hx <= x1; hx++){
+    var hIdx = hy * W + hx;
+    if(mask[hIdx] || seen[hIdx]) continue;
+    // one enclosed hole component
+    var comp = [], cStack = [hIdx]; seen[hIdx] = 2;
+    while(cStack.length){
+      var cIdx = cStack.pop(); comp.push(cIdx);
+      var cx2 = cIdx % W, cy2 = (cIdx / W) | 0;
+      var nb = [cIdx-1, cIdx+1, cIdx-W, cIdx+W];
+      var ok = [cx2 > x0, cx2 < x1, cy2 > y0, cy2 < y1];
+      for(var k = 0; k < 4; k++)
+        if(ok[k] && !mask[nb[k]] && !seen[nb[k]]){
+          seen[nb[k]] = 2; cStack.push(nb[k]); }
+    }
+    if(comp.length <= fillCap){
+      for(var m = 0; m < comp.length; m++) out[comp[m]] = 1;
+      filledArea += comp.length;
+    } else holeArea += comp.length;
+  }
+  // recompute bbox/centroid inside the old bbox only (filled holes
+  // cannot extend it), avoiding a full-image scan per candidate
+  var area2 = 0, sumX = 0, sumY = 0;
+  for(var fy2 = bb.minY; fy2 <= bb.maxY; fy2++)
+    for(var fx2 = bb.minX; fx2 <= bb.maxX; fx2++)
+      if(out[fy2*W+fx2]){ area2++; sumX += fx2; sumY += fy2; }
+  return { mask: out, holeArea: holeArea, filledArea: filledArea,
+    bbox: { minX: bb.minX, minY: bb.minY, maxX: bb.maxX, maxY: bb.maxY,
+      area: area2, cx: area2 ? sumX / area2 : bb.cx,
+      cy: area2 ? sumY / area2 : bb.cy } };
+}
+// Completeness verdict for one flooded region. reasons lists every
+// failed check in plain words for the debug log; ok means the whole
+// object was captured cleanly enough to recolour.
+function evaluateRegion(ctx, mask, holeArea, seed, tol, bb0){
+  var W = ctx.W, H = ctx.H, bb = bb0 || maskBBox(mask, W, H);
+  var reasons = [];
+  if(!bb) return { ok: false, reasons: ["冇區域"], stats: null };
+  var area = bb.area, areaFrac = area / (W * H);
+  var bwPx = bb.maxX - bb.minX + 1, bhPx = bb.maxY - bb.minY + 1;
+  var fill = area / (bwPx * bhPx);
+  var perim = 0, borderEdges = 0, leakEdges = 0, shadeEdges = 0, boundaryEdges = 0;
+  var touches = { l: bb.minX === 0, r: bb.maxX === W-1,
+    t: bb.minY === 0, b: bb.maxY === H-1 };
+  var chromaSum = 0;
+  var outR = 0, outG = 0, outB = 0, outN = 0;
+  for(var y = bb.minY; y <= bb.maxY; y++)
+    for(var x = bb.minX; x <= bb.maxX; x++){
+      var idx = y * W + x;
+      if(!mask[idx]) continue;
+      var j = idx * 4;
+      chromaSum += Math.max(ctx.data[j], ctx.data[j+1], ctx.data[j+2]) -
+        Math.min(ctx.data[j], ctx.data[j+1], ctx.data[j+2]);
+      var nb = [[x-1,y],[x+1,y],[x,y-1],[x,y+1]];
+      for(var k = 0; k < 4; k++){
+        var nx = nb[k][0], ny = nb[k][1];
+        if(nx < 0 || ny < 0 || nx >= W || ny >= H){
+          perim++; borderEdges++; continue;
+        }
+        var nIdx = ny * W + nx;
+        if(mask[nIdx]) continue;
+        perim++; boundaryEdges++;
+        var nj = nIdx * 4;
+        outR += ctx.data[nj]; outG += ctx.data[nj+1]; outB += ctx.data[nj+2];
+        outN++;
+        // Judge the frontier 2px out, past the anti-aliased edge
+        // pixel whose blended colour always looks close to the seed.
+        var fx = x + (nx - x) * 2, fy = y + (ny - y) * 2;
+        var fIdx = (fx >= 0 && fy >= 0 && fx < W && fy < H &&
+          !mask[fy * W + fx]) ? fy * W + fx : nIdx;
+        var nd = colorDistToSeed(ctx, fIdx, seed);
+        // Leak frontier: the flood stopped because the colour drifted
+        // just past tolerance (mid-gradient), or because the same hue
+        // continues in shade — either way the object is only partly
+        // captured. A real object edge jumps well past tolerance.
+        if(nd.dist <= tol * 1.7 || nd.chromaTerm <= tol * 0.7) leakEdges++;
+        // Same hue continuing in a different shade is the strongest
+        // sign the flood captured only the lit (or only the shaded)
+        // part of one object — counted separately, tighter limit.
+        if(nd.chromaTerm <= tol * 0.9 && nd.dist > tol &&
+           Math.abs(ctx.lum[fIdx] - seed.lum) >= 28) shadeEdges++;
+      }
+    }
+  var compactness = perim * perim / (4 * Math.PI * area);
+  var leakFrac = boundaryEdges ? leakEdges / boundaryEdges : 1;
+  var shadeFrac = boundaryEdges ? shadeEdges / boundaryEdges : 0;
+  var borderFrac = perim ? borderEdges / perim : 0;
+  var holeFrac = holeArea / (area + holeArea);
+  var meanChroma = chromaSum / area;
+  var touchCount = (touches.l?1:0) + (touches.r?1:0) +
+    (touches.t?1:0) + (touches.b?1:0);
+  if(areaFrac < REGION_MIN_AREA) reasons.push("太細");
+  if(areaFrac > REGION_MAX_AREA) reasons.push("太大");
+  if(bwPx > W * 0.62 || bhPx > H * 0.62) reasons.push("範圍太闊");
+  if(Math.max(bwPx, bhPx) / Math.max(1, Math.min(bwPx, bhPx)) > 5.5)
+    reasons.push("形狀太長");
+  if(fill < 0.34) reasons.push("唔實淨");
+  if(compactness > 6.5) reasons.push("邊緣斑駁");
+  if(leakFrac > 0.50) reasons.push("邊界唔完整");
+  if(shadeFrac > 0.10) reasons.push("只捉到半個物件");
+  if(borderFrac > 0.32 || touchCount >= 3) reasons.push("貼邊太多");
+  if(holeFrac > 0.28) reasons.push("窿太多");
+  if(meanChroma < 30) reasons.push("顏色太淡");
+  if(seed.lum < 26 || seed.lum > 240) reasons.push("太暗或太光");
+  var stats = { area: area, areaFrac: areaFrac, bbox: bb,
+    bwPx: bwPx, bhPx: bhPx, fill: fill, compactness: compactness,
+    leakFrac: leakFrac, shadeFrac: shadeFrac,
+    borderFrac: borderFrac, holeFrac: holeFrac,
+    meanChroma: meanChroma,
+    outside: outN ? { r: outR/outN, g: outG/outN, b: outB/outN } : null };
+  return { ok: reasons.length === 0, reasons: reasons, stats: stats };
+}
+// Recolour one pixel: hue rotation around the luminance, so shading,
+// highlights and grain survive exactly (pre-clamp). amt calibrates
+// the rotation; dir picks which way round the colour wheel.
+function recolourParams(amt, dir){
+  var theta = dir * (16 + 108 * amt) * Math.PI / 180;
+  return { cosT: Math.cos(theta), sinT: Math.sin(theta),
+    chroma: 1 + 0.06 * amt };
+}
+function recolourPixel(r, g, b, amt, dir, params){
+  var p = params || recolourParams(amt, dir);
+  var lum = 0.299*r + 0.587*g + 0.114*b;
+  var u = r - lum, v = b - lum;
+  var nr = lum + (u * p.cosT - v * p.sinT) * p.chroma;
+  var nb = lum + (u * p.sinT + v * p.cosT) * p.chroma;
+  var ng = (lum - 0.299*nr - 0.114*nb) / 0.587;
+  function clamp255(v2){ return v2 < 0 ? 0 : v2 > 255 ? 255 : v2; }
+  return [clamp255(nr), clamp255(ng), clamp255(nb)];
+}
+function measureRegionRecolour(ctx, mask, amt, dir){
+  var total = 0, strong = 0, n = 0, stride = 1;
+  var area = 0, i;
+  for(i = 0; i < mask.length; i++) if(mask[i]) area++;
+  if(area > 5000) stride = Math.ceil(area / 5000);
+  var seen = 0, sumR = 0, sumG = 0, sumB = 0;
+  var params = recolourParams(amt, dir);
+  for(i = 0; i < mask.length; i++){
+    if(!mask[i]) continue;
+    if((seen++ % stride) !== 0) continue;
+    var j = i * 4;
+    var c = recolourPixel(ctx.data[j], ctx.data[j+1], ctx.data[j+2],
+      amt, dir, params);
+    var d = (Math.abs(c[0]-ctx.data[j]) + Math.abs(c[1]-ctx.data[j+1]) +
+      Math.abs(c[2]-ctx.data[j+2])) / 3;
+    total += d; if(d > 20) strong++; n++;
+    sumR += c[0]; sumG += c[1]; sumB += c[2];
+  }
+  if(!n) return { mean: 0, strong: 0, meanColor: null };
+  return { mean: total / n, strong: strong / n,
+    meanColor: { r: sumR/n, g: sumG/n, b: sumB/n } };
+}
+// Pick direction + strength landing the mean difference in the
+// visible-but-not-glaring window, preferring a result colour that
+// still stands apart from what surrounds the object.
+function calibrateRegion(ctx, mask, stats){
+  var best = null;
+  [1, -1].forEach(function(dir){
+    [0.07, 0.14, 0.22, 0.32, 0.45, 0.62, 0.85, 1.1].forEach(function(amt){
+      var m = measureRegionRecolour(ctx, mask, amt, dir);
+      var contrast = 999;
+      if(stats.outside && m.meanColor){
+        var dr = m.meanColor.r - stats.outside.r,
+            dg = m.meanColor.g - stats.outside.g,
+            db = m.meanColor.b - stats.outside.b;
+        contrast = Math.sqrt(dr*dr + dg*dg + db*db) / Math.sqrt(3);
+      }
+      var inWindow = m.mean >= REGION_MIN_MEAN && m.mean <= REGION_MAX_MEAN;
+      var score = Math.abs(m.mean - REGION_TARGET_MEAN) +
+        (inWindow ? 0 : 200) + Math.max(0, 30 - contrast) * 1.5;
+      if(!best || score < best.score)
+        best = { amt: amt, dir: dir, mean: m.mean, strong: m.strong,
+          contrast: contrast, inWindow: inWindow, score: score };
+    });
+  });
+  return best;
+}
+function regionCandidateScore(stats, calib){
+  var areaPenalty = Math.abs(Math.log(stats.areaFrac / 0.018)) * 14;
+  return 100 - areaPenalty - stats.leakFrac * 45 -
+    Math.max(0, 0.55 - stats.fill) * 40 -
+    Math.max(0, stats.compactness - 2.5) * 4 -
+    Math.abs(calib.mean - REGION_TARGET_MEAN) * 0.7 +
+    Math.min(stats.meanChroma, 110) * 0.12;   // prefer a real colour
+}
+// Search the photo for complete recoloured-object candidates.
+// Returns {candidates, rejected, seedsTried}; each candidate carries
+// its mask for overlap checks during selection (stripped before the
+// diff is stored). Rejection reasons are counted for the debug log,
+// so a photo with no usable region says why it fell back.
+function findRegionCandidates(data, W, H, rng, want){
+  var ctx = makeColorContext(data, W, H);
+  var seeds = [];
+  for(var sy = 8; sy < H - 4; sy += 15)
+    for(var sx = 8; sx < W - 4; sx += 15) seeds.push([sx, sy]);
+  seeds = shuffle(seeds, rng);
+  var candidates = [], rejected = {}, seedsTried = 0;
+  var blocked = new Uint8Array(W * H);   // accepted / huge regions
+  var maxArea = Math.floor(W * H * (REGION_MAX_AREA + 0.02));
+  function noteReject(reasons){
+    reasons.forEach(function(r){ rejected[r] = (rejected[r] || 0) + 1; });
+  }
+  function markBlocked(mask, bb){
+    if(!mask || !bb) return;
+    for(var by = bb.minY; by <= bb.maxY; by++)
+      for(var bx = bb.minX; bx <= bb.maxX; bx++)
+        if(mask[by*W+bx]) blocked[by*W+bx] = 1;
+  }
+  var enough = Math.max(8, (want || 5) * 2);
+  for(var s = 0; s < seeds.length && seedsTried < 170; s++){
+    if(candidates.length >= enough) break;
+    var px = seeds[s][0], py = seeds[s][1];
+    if(blocked[py * W + px]) continue;
+    var seed = seedColorAt(ctx, px, py);
+    if(seed.chroma < 30 || seed.lum < 26 || seed.lum > 240) continue;
+    seedsTried++;
+    var bestHere = null, hugeMask = null, deadMask = null, deadBBox = null;
+    for(var t = 0; t < REGION_TOLS.length; t++){
+      var tol = REGION_TOLS[t];
+      var flooded = floodRegion(ctx, px, py, seed, tol, maxArea);
+      if(flooded.overflow){
+        if(t === 0) hugeMask = flooded;
+        noteReject(["太大"]);
+        continue;
+      }
+      if(!flooded.area) continue;
+      var cleaned = cleanRegionMask(flooded.mask, W, H, flooded.bbox);
+      var ev = evaluateRegion(ctx, cleaned.mask, cleaned.holeArea, seed, tol,
+        cleaned.bbox);
+      if(!ev.ok){
+        noteReject(ev.reasons);
+        // shape failures will fail from any seed in the same blob;
+        // leak/shade failures might pass from a better-centred seed
+        if(ev.stats && ev.stats.areaFrac >= 0.0035 &&
+           ev.reasons.some(function(r){
+             return r === "唔實淨" || r === "邊緣斑駁" || r === "貼邊太多" ||
+               r === "形狀太長" || r === "窿太多";
+           })){ deadMask = cleaned.mask; deadBBox = cleaned.bbox; }
+        continue;
+      }
+      var calib = calibrateRegion(ctx, cleaned.mask, ev.stats);
+      if(!calib.inWindow || calib.contrast < 18){
+        noteReject([calib.inWindow ? "同周圍太似" : "差異量唔啱"]);
+        deadMask = cleaned.mask; deadBBox = cleaned.bbox;
+        continue;
+      }
+      var score = regionCandidateScore(ev.stats, calib);
+      if(!bestHere || score > bestHere.score)
+        bestHere = { mask: cleaned.mask, stats: ev.stats, calib: calib,
+          tol: tol, seedX: px, seedY: py, score: score };
+      if(score > 72) break;      // clean region; no need to widen
+    }
+    if(hugeMask && !bestHere){ markBlocked(hugeMask.mask, hugeMask.bbox); continue; }
+    if(!bestHere){ markBlocked(deadMask, deadBBox); continue; }
+    // dedupe: same object found from another seed
+    var duplicate = -1;
+    for(var c = 0; c < candidates.length; c++){
+      var other = candidates[c], overlap = 0;
+      var ob = other.stats.bbox, nb2 = bestHere.stats.bbox;
+      var ox0 = Math.max(ob.minX, nb2.minX), ox1 = Math.min(ob.maxX, nb2.maxX);
+      var oy0 = Math.max(ob.minY, nb2.minY), oy1 = Math.min(ob.maxY, nb2.maxY);
+      if(ox0 > ox1 || oy0 > oy1) continue;
+      for(var oy = oy0; oy <= oy1; oy++)
+        for(var ox = ox0; ox <= ox1; ox++)
+          if(other.mask[oy*W+ox] && bestHere.mask[oy*W+ox]) overlap++;
+      if(overlap > 0.45 * Math.min(other.stats.area, bestHere.stats.area)){
+        duplicate = c; break;
+      }
+    }
+    if(duplicate >= 0){
+      if(bestHere.score > candidates[duplicate].score)
+        candidates[duplicate] = bestHere;
+    } else candidates.push(bestHere);
+    markBlocked(bestHere.mask, bestHere.stats.bbox);
+  }
+  candidates.sort(function(a, b){ return b.score - a.score; });
+  return { candidates: candidates.slice(0, 24), rejected: rejected,
+    seedsTried: seedsTried, ctx: ctx };
+}
+// Greedily choose up to count region diffs: best completeness first,
+// spread apart, masks not overlapping. Returns stored-diff objects
+// (no mask); judgement centre/extent come from the region itself.
+function chooseRegionDiffs(candidates, count, aspect, rng, W, H){
+  var chosen = [], chosenCands = [];
+  var ranked = candidates.map(function(cand){
+    return { cand: cand, rank: cand.score + (rng() - 0.5) * 10 };
+  }).sort(function(a, b){ return b.rank - a.rank; });
+  for(var i = 0; i < ranked.length && chosen.length < count; i++){
+    var cand = ranked[i].cand, st = cand.stats, bb = st.bbox;
+    var diff = {
+      x: +((bb.cx + 0.5) / W).toFixed(4),
+      y: +((bb.cy + 0.5) / H).toFixed(4),
+      r: +(Math.sqrt(st.area / Math.PI) / W).toFixed(4),
+      bw: +(st.bwPx / 2 / W).toFixed(4),
+      bh: +(st.bhPx / 2 / H).toFixed(4),
+      type: "hue", mode: "region",
+      hue: cand.calib.dir * 40, dir: cand.calib.dir,
+      amt: cand.calib.amt, ang: 0, dx: 0, dy: 0,
+      sx: +((cand.seedX + 0.5) / W).toFixed(4),
+      sy: +((cand.seedY + 0.5) / H).toFixed(4),
+      tol: cand.tol,
+      seed: Math.floor(rng() * 1000000000),
+      squash: +(0.78 + rng() * 0.22).toFixed(3),
+      rot: +(rng() * Math.PI).toFixed(3),
+      vis: Math.round(cand.calib.mean),
+      visStrong: +cand.calib.strong.toFixed(2),
+      visTex: 0, visHot: 0,
+      areaFrac: +st.areaFrac.toFixed(4),
+      leakFrac: +st.leakFrac.toFixed(2)
+    };
+    diff.sepR = +Math.max(diff.bw, diff.bh / aspect).toFixed(4);
+    var clash = false;
+    for(var k = 0; k < chosen.length; k++){
+      var dx = diff.x - chosen[k].x, dy = (diff.y - chosen[k].y) / aspect;
+      // regions are judged by mask overlap below; centres only need a
+      // modest gap (stacked objects like sign over awning are fine)
+      if(Math.sqrt(dx*dx + dy*dy) < (diff.r + chosen[k].r) * 0.65){
+        clash = true; break;
+      }
+      // actual mask overlap (elongated regions can touch off-centre)
+      var other = chosenCands[k], overlap = 0;
+      var ob = other.stats.bbox;
+      var ox0 = Math.max(ob.minX, bb.minX), ox1 = Math.min(ob.maxX, bb.maxX);
+      var oy0 = Math.max(ob.minY, bb.minY), oy1 = Math.min(ob.maxY, bb.maxY);
+      if(ox0 <= ox1 && oy0 <= oy1){
+        for(var oy = oy0; oy <= oy1 && !clash; oy++)
+          for(var ox = ox0; ox <= ox1; ox++)
+            if(other.mask[oy*W+ox] && cand.mask[oy*W+ox]){
+              if(++overlap > 0.02 * Math.min(st.area, other.stats.area)){
+                clash = true; break;
+              }
+            }
+      }
+      if(clash) break;
+    }
+    if(clash) continue;
+    chosen.push(diff); chosenCands.push(cand);
+  }
+  return chosen;
+}
 // Hint: every online player must tap 提示. When the last one does, one
 // remaining diff is revealed as found:"hint" and nobody scores it, so a
 // round can never stay stuck on one last invisible-feeling spot.
@@ -695,14 +1173,24 @@ function requestGiveUp(room, pid, round, nowMs){
 // unchanged, so tapping anywhere on the visible altered patch still
 // counts at any zoom.
 function hitTest(diffs, x, y, aspect, scale){
-  var best = -1, bestDist = Infinity;
+  var best = -1, bestRatio = Infinity;
   var floor = 0.068 / Math.max(1, scale || 1);
   for(var i = 0; i < diffs.length; i++){
     var d = diffs[i];
     var dx = x - d.x, dy = (y - d.y) / aspect;
-    var dist = Math.sqrt(dx*dx + dy*dy);
-    var hitR = Math.max(d.r * 1.55, floor);
-    if(dist <= hitR && dist < bestDist){ best = i; bestDist = dist; }
+    var ratio;
+    if(d.bw && d.bh){
+      // whole-object region: judge by the region's own centre and
+      // extent (ellipse over its bounding box), same 1.55 generosity
+      // and finger floor as a patch
+      var ex = dx / Math.max(d.bw, floor);
+      var ey = dy / Math.max(d.bh / aspect, floor);
+      ratio = Math.sqrt(ex*ex + ey*ey) / 1.55;
+    } else {
+      var dist = Math.sqrt(dx*dx + dy*dy);
+      ratio = dist / Math.max(d.r * 1.55, floor);
+    }
+    if(ratio <= 1 && ratio < bestRatio){ best = i; bestRatio = ratio; }
   }
   return best;
 }
@@ -1857,6 +2345,77 @@ function makeDiffPatch(src, w, h, d, feather){
   }
   return { patch: patch, sx: sx, sy: sy, size: size, rPx: rPx };
 }
+/* Whole-object recolour rendering: re-derive the region mask from
+   the stored seed + tolerance on the fixed 360px segmentation grid
+   (the same grid the host verified on), recolour it keeping the
+   photo's shading, feather the edge by a pixel or two, and draw the
+   bounding box scaled up. If the mask somehow does not reproduce
+   (area far from the verified area), fall back to the old hue patch
+   at the same spot so the diff is never invisible, and log it. */
+function drawRegionDiff(ctx, img, w, h, d){
+  var segW = REGION_SEG_W, segH = Math.max(1, Math.round(segW * h / w));
+  var seg = document.createElement("canvas");
+  seg.width = segW; seg.height = segH;
+  var sctx = seg.getContext("2d");
+  sctx.drawImage(img, 0, 0, segW, segH);
+  var data = sctx.getImageData(0, 0, segW, segH).data;
+  var cctx = makeColorContext(data, segW, segH);
+  var seedX = Math.min(segW - 1, Math.max(0, Math.floor(d.sx * segW)));
+  var seedY = Math.min(segH - 1, Math.max(0, Math.floor(d.sy * segH)));
+  var seed = seedColorAt(cctx, seedX, seedY);
+  var flooded = floodRegion(cctx, seedX, seedY, seed, d.tol,
+    Math.floor(segW * segH * (REGION_MAX_AREA + 0.02)));
+  var cleaned = flooded.area && !flooded.overflow
+    ? cleanRegionMask(flooded.mask, segW, segH, flooded.bbox) : null;
+  var bb = cleaned && cleaned.bbox;
+  var areaFrac = bb ? bb.area / (segW * segH) : 0;
+  if(!bb || (d.areaFrac &&
+     (areaFrac < d.areaFrac * 0.25 || areaFrac > d.areaFrac * 4))){
+    logLine("⚠ 物件變色區域重現唔到（面積 " + areaFrac.toFixed(3) +
+      " 對驗證 " + (d.areaFrac || "?") + "），退返舊法色塊");
+    var made = makeDiffPatch(img, w, h, d, true);
+    ctx.drawImage(made.patch, made.sx, made.sy);
+    return;
+  }
+  var pad = 2;
+  var x0 = Math.max(0, bb.minX - pad), y0 = Math.max(0, bb.minY - pad);
+  var x1 = Math.min(segW - 1, bb.maxX + pad), y1 = Math.min(segH - 1, bb.maxY + pad);
+  var pw = x1 - x0 + 1, ph = y1 - y0 + 1;
+  // feathered alpha: two 3x3 box blurs of the mask
+  var alpha = new Float32Array(pw * ph), tmp = new Float32Array(pw * ph);
+  for(var y = 0; y < ph; y++) for(var x = 0; x < pw; x++)
+    alpha[y*pw+x] = cleaned.mask[(y0+y)*segW + (x0+x)] ? 1 : 0;
+  for(var pass = 0; pass < 2; pass++){
+    for(var by = 0; by < ph; by++) for(var bx = 0; bx < pw; bx++){
+      var sum = 0, cnt = 0;
+      for(var oy = -1; oy <= 1; oy++) for(var ox = -1; ox <= 1; ox++){
+        var nx = bx + ox, ny = by + oy;
+        if(nx < 0 || ny < 0 || nx >= pw || ny >= ph) continue;
+        sum += alpha[ny*pw+nx]; cnt++;
+      }
+      tmp[by*pw+bx] = sum / cnt;
+    }
+    var swap = alpha; alpha = tmp; tmp = swap;
+  }
+  var patch = document.createElement("canvas");
+  patch.width = pw; patch.height = ph;
+  var pctx = patch.getContext("2d");
+  var out = pctx.createImageData(pw, ph);
+  for(var py = 0; py < ph; py++) for(var px = 0; px < pw; px++){
+    var a = alpha[py*pw+px];
+    if(a <= 0.02) continue;
+    var si = ((y0+py)*segW + (x0+px)) * 4, di = (py*pw+px) * 4;
+    var c = recolourPixel(data[si], data[si+1], data[si+2], d.amt, d.dir);
+    out.data[di]   = data[si]   + (c[0] - data[si]) * a;
+    out.data[di+1] = data[si+1] + (c[1] - data[si+1]) * a;
+    out.data[di+2] = data[si+2] + (c[2] - data[si+2]) * a;
+    out.data[di+3] = 255;
+  }
+  pctx.putImageData(out, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(patch, 0, 0, pw, ph,
+    x0 / segW * w, y0 / segH * h, pw / segW * w, ph / segH * h);
+}
 function drawAltered(img, diffs){
   var canvas = $("canvas-b");
   var w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
@@ -1864,6 +2423,10 @@ function drawAltered(img, diffs){
   var ctx = canvas.getContext("2d");
   ctx.drawImage(img, 0, 0, w, h);
   diffs.forEach(function(d){
+    if(d.mode === "region" && d.sx != null && d.tol){
+      drawRegionDiff(ctx, img, w, h, d);
+      return;
+    }
     var made = makeDiffPatch(img, w, h, d, true);
     ctx.drawImage(made.patch, made.sx, made.sy);
   });
@@ -1930,13 +2493,44 @@ function verifiedDiffsForImage(img, count, aspect, rng){
   var analysis = document.createElement("canvas");
   analysis.width = aw; analysis.height = ah;
   analysis.getContext("2d").drawImage(img, 0, 0, aw, ah);
-  var diffs = placeDiffsVerified(count, aspect, rng, function(cand){
-    return scoreCandidate(analysis, aw, ah, cand);
-  });
+  // Whole-object recolour first: search the photo for complete
+  // same-colour regions on the fixed segmentation grid. Slots with
+  // no complete region fall back to the texture-preserving patches,
+  // verified exactly as before.
+  var segW = REGION_SEG_W, segH = Math.max(1, Math.round(segW / aspect));
+  var seg = document.createElement("canvas");
+  seg.width = segW; seg.height = segH;
+  var sctx = seg.getContext("2d");
+  sctx.drawImage(img, 0, 0, segW, segH);
+  var segData = sctx.getImageData(0, 0, segW, segH).data;
+  var search = findRegionCandidates(segData, segW, segH, rng, count);
+  var regionDiffs = chooseRegionDiffs(search.candidates, count, aspect,
+    rng, segW, segH);
+  var rejectSummary = Object.keys(search.rejected).sort(function(a, b){
+    return search.rejected[b] - search.rejected[a];
+  }).slice(0, 4).map(function(k){
+    return k + "×" + search.rejected[k];
+  }).join("、");
+  logLine("物件變色搜尋：試咗 " + search.seedsTried + " 個種子，完整區域 " +
+    search.candidates.length + " 個，用咗 " + regionDiffs.length + "/" + count +
+    " 處" + (regionDiffs.length < count
+      ? "，其餘退返舊法（棄用原因：" + (rejectSummary || "冇候選") + "）" : ""));
+  var diffs = placeDiffsVerified(count - regionDiffs.length, aspect, rng,
+    function(cand){ return scoreCandidate(analysis, aw, ah, cand); },
+    regionDiffs);
+  diffs = shuffle(diffs, rng);   // hint order should not favour a kind
   diffs.forEach(function(d, i){
+    if(d.mode === "region"){
+      logLine("錯處" + (i + 1) + " 物件變色 差異量=" + d.vis +
+        " 強變化比例=" + d.visStrong + " 區域佔圖=" +
+        (d.areaFrac * 100).toFixed(1) + "% 漏邊=" +
+        Math.round(d.leakFrac * 100) + "% ✓成個物件變色");
+      return;
+    }
     var m = { type: d.type, mean: d.vis, strong: d.visStrong,
       texture: d.visTex, hot: d.visHot };
-    logLine("錯處" + (i + 1) + " " + d.type + (d.mode ? "/" + d.mode : "") +
+    logLine("錯處" + (i + 1) + " 退返舊法 " + d.type +
+      (d.mode ? "/" + d.mode : "") +
       " 差異量=" + d.vis + " 強變化比例=" + d.visStrong + " 紋理=" + d.visTex +
       (isNaturalDiff(m) ? " ✓自然又睇得出"
         : isVisibleDiff(m) ? " ⚠睇得出但偏強/偏平" : " ⚠偏弱"));
@@ -1965,8 +2559,15 @@ function drawRings(){
         ((found[idx] === "hint" || found[idx] === "giveup") ? " hint" : "");
       ring.style.left = (d.x * 100) + "%";
       ring.style.top = (d.y * 100) + "%";
-      ring.style.width = (d.r * 2 * 100) + "%";
-      ring.style.aspectRatio = "1";
+      if(d.bw && d.bh){
+        // ellipse over the recoloured object's own extent
+        ring.style.width = (d.bw * 2 * 100) + "%";
+        ring.style.aspectRatio =
+          String((d.bw / d.bh) * (rd.aspect || GAME_ASPECT));
+      } else {
+        ring.style.width = (d.r * 2 * 100) + "%";
+        ring.style.aspectRatio = "1";
+      }
       ring.style.borderColor = colorOf(found[idx]);
       var who = document.createElement("span");
       who.className = "who";
